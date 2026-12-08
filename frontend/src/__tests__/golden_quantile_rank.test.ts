@@ -134,27 +134,29 @@ describe('golden quantile rank regression (btc_daily.csv)', () => {
 
   it('does not drop early history by starting residual ranks at day 800 (Q2 vs Q3 bug)', () => {
     // Mobile snapshot used residuals from day >= 800 while backend /current used full history.
-    // On deep cheap regimes that truncation alone can change today's label (e.g. Q3 → Q2).
+    // On cheap regimes (around Q3) that truncation alone shifts the empirical CDF (e.g. Q3 → Q2).
     if (allPoints.length < 100) return;
 
-    const point = allPoints[allPoints.length - 1];
     const truncated = allPoints.filter(p => p.x >= 800);
     const truncatedResiduals = buildLogResiduals(
       truncated.map(p => ({ x: p.x, y: p.y })),
       model
     );
 
-    const fullRank = computePointQuantileRank(fullResiduals, model, point.x, point.y);
-    const truncRank = computePointQuantileRank(truncatedResiduals, model, point.x, point.y);
+    // Probe a fixed 3rd-percentile price rather than the live latest close so the test stays
+    // deterministic even when the latest close sits at the single lowest residual in history.
+    const probeResidual = fullResiduals[Math.floor(fullResiduals.length * 0.03)];
+    const probeDay = allPoints[allPoints.length - 1].x;
+    const probePrice = 10 ** (model.intercept + model.slope * Math.log10(probeDay) + probeResidual);
+
+    const fullRank = computePointQuantileRank(fullResiduals, model, probeDay, probePrice);
+    const truncRank = computePointQuantileRank(truncatedResiduals, model, probeDay, probePrice);
     expect(fullRank).not.toBeNull();
     expect(truncRank).not.toBeNull();
 
-    // Truncation must not be treated as equivalent to the full residual CDF.
-    // At cheap extremes the ranks diverge enough to flip the displayed Q-label.
-    if (fullRank!.quantile < 0.05) {
-      expect(truncRank!.quantile).not.toBeCloseTo(fullRank!.quantile, 3);
-    }
-    // Regardless of level, full-history residual count must include pre-day-800 points.
+    // Truncation must materially shift low-quantile ranks because early history holds deep lows.
+    expect(truncRank!.quantile).not.toBeCloseTo(fullRank!.quantile, 3);
+    // Full-history residual count must include pre-day-800 points.
     expect(fullResiduals.length).toBeGreaterThan(truncatedResiduals.length);
   });
 

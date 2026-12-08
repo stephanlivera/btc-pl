@@ -69,18 +69,21 @@ def test_current_quantile_matches_full_residual_cdf(fitted_model):
     assert abs(residual - pos["residual"]) < 1e-5
     assert abs(std_residual - pos["std_residual"]) < 1e-5
     assert pos["quantile_label"] == f"Q{int(round(manual_q * 100))}"
-    # Truncating early history (day >= 800) is NOT equivalent — documents the bug class
+    # Truncating early history (day >= 800) is NOT equivalent — documents the Q2 vs Q3 bug class.
+    # Evaluate at a fixed 3rd-percentile probe rather than today's live close so the check
+    # stays deterministic even if today happens to be the single lowest residual on record.
     mask = df["days"].to_numpy() >= 800
-    if mask.sum() < len(df) and pos["quantile"] < 0.05:
-        # Build truncated standardized residuals from day>=800 rows only
+    if mask.sum() < len(df):
+        probe_res = float(np.quantile(std_residuals, 0.03))
+        full_probe_q = float((std_residuals <= probe_res).mean())
         sub = df.loc[df["days"] >= 800]
         trunc_raw = (
             sub["log_close"].to_numpy(dtype=float)
             - (a + b * sub["log_days"].to_numpy(dtype=float))
         )
         trunc_std = fitted_model._standardize_residuals(trunc_raw, sub["days"].to_numpy(dtype=float))
-        trunc_q = float((trunc_std <= std_residual).mean())
-        assert abs(trunc_q - manual_q) > 1e-4, (
+        trunc_probe_q = float((trunc_std <= probe_res).mean())
+        assert abs(trunc_probe_q - full_probe_q) > 1e-3, (
             "Expected day>=800 truncation to change low-quantile rank; "
             "if this fails the residual sample may already exclude early history"
         )
