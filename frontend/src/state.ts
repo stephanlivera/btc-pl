@@ -1,6 +1,6 @@
 // Shared mutable application state
 import { END_OF_2035_DAYS as IMPORTED_END_OF_2035_DAYS } from './utils';
-import type { Q50ModelParams } from './utils';
+import type { ModelCurveParams, Q50ModelParams } from './utils';
 import { terminal } from './theme';
 
 export const state = {
@@ -32,9 +32,11 @@ export const state = {
   monteCarloChart: null as any,
 
   // Tooltip / chart context
+  fullHistoricalPoints: [] as Array<{ x: number; y: number }>,
   lastHistoricalPoints: [] as Array<{ x: number; y: number }>,
   lastCurves: {} as Record<string, Array<{ x: number; y: number }>>,
   q50Model: null as Q50ModelParams | null,
+  curveParams: null as ModelCurveParams | null,
   /** Full-history log-residuals around Q50 (must match backend _log_residuals range). */
   fullLogResiduals: [] as number[],
   quantileContextKey: null as string | null,

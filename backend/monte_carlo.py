@@ -176,6 +176,20 @@ def apply_soft_floor(r: np.ndarray | float, floor: float) -> np.ndarray | float:
     return np.maximum(reflected, floor)
 
 
+def _sample_shocks_matrix(
+    rng: np.random.Generator,
+    n_paths: int,
+    n_steps: int,
+    shock: ShockDist,
+    student_df: int = STUDENT_T_DF,
+) -> np.ndarray:
+    """Draw (n_paths, n_steps) shocks preserving exact per-path prefix stability."""
+    shocks = np.empty((n_paths, n_steps), dtype=float)
+    for p in range(n_paths):
+        shocks[p] = _sample_shocks(rng, n_steps, shock, student_df)
+    return shocks
+
+
 def simulate_ou_residual_paths(
     n_steps: int,
     n_paths: int,
@@ -192,8 +206,8 @@ def simulate_ou_residual_paths(
 ) -> np.ndarray:
     """Return residual paths with shape (n_steps + 1, n_paths), including t0.
 
-    Paths are generated sequentially so the first k paths with a given seed
-    stay identical when n_paths increases.
+    Paths are generated so the first k paths with a given seed stay identical
+    when n_paths increases, while stepping vectorized across all paths in NumPy.
     """
     if n_steps < 1:
         raise ValueError("n_steps must be >= 1")
@@ -210,15 +224,15 @@ def simulate_ou_residual_paths(
     )
     floor = float(floor_value) if floor_value is not None else -np.inf
 
-    for p in range(n_paths):
-        r = float(r0)
-        paths[0, p] = r
-        shocks = _sample_shocks(rng, n_steps, shock, student_df)
-        for t in range(n_steps):
-            r = mu + (r - mu) * phi + step_sigma * float(shocks[t])
-            if soft_floor:
-                r = float(apply_soft_floor(r, floor))
-            paths[t + 1, p] = r
+    shocks = _sample_shocks_matrix(rng, n_paths, n_steps, shock, student_df)
+    r = np.full(n_paths, float(r0), dtype=float)
+    paths[0] = r
+    drift = mu * (1.0 - phi)
+    for t in range(n_steps):
+        r = drift + phi * r + step_sigma * shocks[:, t]
+        if soft_floor:
+            r = np.maximum(np.where(r < floor, 2.0 * floor - r, r), floor)
+        paths[t + 1] = r
 
     return paths
 
@@ -282,22 +296,34 @@ def simulate_price_ensemble(
         floor = float(floor_value) if floor_value is not None else -np.inf
         log_spot = math.log10(max(spot_anchor, 0.01))
         log_start_d = math.log10(float(start_days))
-        idx_set = {int(step): col for col, step in enumerate(idx)}
-        prices = np.empty((len(idx), n_paths), dtype=float)
 
-        for p in range(n_paths):
-            pair = trend_samples[int(rng_trend.integers(0, n_rep))]
-            a_p, b_p = float(pair[0]), float(pair[1])
-            r = log_spot - (a_p + b_p * log_start_d)
-            prices[0, p] = max(0.01, spot_anchor)
-            shocks = _sample_shocks(rng_shock, n_steps, shock, student_df)
-            for t in range(n_steps):
-                r = mu + (r - mu) * phi + step_sigma * float(shocks[t])
-                if soft_floor:
-                    r = float(apply_soft_floor(r, floor))
-                col = idx_set.get(t + 1)
-                if col is not None:
-                    prices[col, p] = max(0.01, 10.0 ** (a_p + b_p * float(log_days_out[col]) + r))
+        samples_arr = np.asarray(trend_samples, dtype=float)
+        picks = np.fromiter(
+            (int(rng_trend.integers(0, n_rep)) for _ in range(n_paths)),
+            dtype=int,
+            count=n_paths,
+        )
+        a_arr = samples_arr[picks, 0]
+        b_arr = samples_arr[picks, 1]
+
+        shocks = _sample_shocks_matrix(rng_shock, n_paths, n_steps, shock, student_df)
+        r = log_spot - (a_arr + b_arr * log_start_d)
+        prices = np.empty((len(idx), n_paths), dtype=float)
+        prices[0] = max(0.01, spot_anchor)
+
+        next_col = 1
+        next_step = int(idx[next_col]) if next_col < len(idx) else -1
+        drift = mu * (1.0 - phi)
+        for t in range(n_steps):
+            r = drift + phi * r + step_sigma * shocks[:, t]
+            if soft_floor:
+                r = np.maximum(np.where(r < floor, 2.0 * floor - r, r), floor)
+            if t + 1 == next_step:
+                prices[next_col] = np.maximum(
+                    0.01, 10.0 ** (a_arr + b_arr * float(log_days_out[next_col]) + r)
+                )
+                next_col += 1
+                next_step = int(idx[next_col]) if next_col < len(idx) else -1
     else:
         residuals = simulate_ou_residual_paths(
             n_steps=n_steps,
@@ -378,9 +404,17 @@ def simulate_price_ensemble(
 def build_calibration(
     model: QuantilePowerLawModel,
     history_years: float = DEFAULT_HISTORY_YEARS,
+    *,
+    include_residuals: bool = True,
+    include_history: bool = True,
 ) -> dict:
     if not model.results:
         raise RuntimeError("Model has not been fitted yet.")
+
+    cache = getattr(model, "_calibration_cache", None)
+    cache_key = (round(float(history_years), 4), bool(include_residuals), bool(include_history))
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
 
     days, residuals = _residuals_and_days(model)
     a, b = _q50_params(model)
@@ -393,16 +427,19 @@ def build_calibration(
 
     # Trailing 4-year calibration reflects modern BTC volatility (~2.6%/d vs ~4.8%/d full history).
     recent_cutoff = latest_days - int(round(RECENT_VOL_WINDOW_YEARS * 365.25))
-    recent_residuals = residuals[days >= recent_cutoff]
+    lo_recent = int(np.searchsorted(days, recent_cutoff, side="left"))
+    recent_residuals = residuals[lo_recent:]
     ou_recent = calibrate_ou(recent_residuals) if recent_residuals.size >= 60 else ou_full
     floor_q1_offset = float(model._residual_offset(FLOOR_QUANTILE))
 
-    hist_start = max(int(days[0]), latest_days - int(round(history_years * 365.25)))
-    hist_df = model.df[model.df["days"] >= hist_start]
-    history_points = [
-        {"x": int(d), "y": round(float(p), 2)}
-        for d, p in zip(hist_df["days"].to_numpy(), hist_df["Close"].to_numpy())
-    ]
+    if include_history:
+        hist_start = max(int(days[0]), latest_days - int(round(history_years * 365.25)))
+        hist_days, hist_closes = model.get_historical_compact(hist_start, latest_days, step=1)
+        history_points = [
+            {"x": d, "y": round(c, 2)} for d, c in zip(hist_days, hist_closes)
+        ]
+    else:
+        history_points = []
 
     ou_payload = {
         **{
@@ -430,7 +467,7 @@ def build_calibration(
 
     bootstrap_samples = model.get_bootstrap_trend_samples(max_samples=200)
 
-    return {
+    payload = {
         "meta": {
             "data_end_date": str(model.data_end_date) if model.data_end_date else None,
             "ref_days": model.ref_days,
@@ -459,11 +496,15 @@ def build_calibration(
         "history": {
             "points": history_points,
         },
-        "residual_series": {
-            "days": [int(d) for d in days],
-            "values": [round(float(v), 6) for v in residuals],
-        },
     }
+    if include_residuals:
+        payload["residual_series"] = {
+            "days": days.tolist(),
+            "values": np.round(residuals, 6).tolist(),
+        }
+    if cache is not None:
+        cache[cache_key] = payload
+    return payload
 
 
 def run_simulation(
@@ -492,7 +533,7 @@ def run_simulation(
     if not 0.1 <= vol_scale <= 3.0:
         raise ValueError("vol_scale must be between 0.1 and 3.0")
 
-    calib = build_calibration(model)
+    calib = build_calibration(model, include_residuals=False, include_history=False)
     a = float(calib["trend"]["a"])
     b = float(calib["trend"]["b"])
     trend_samples = (

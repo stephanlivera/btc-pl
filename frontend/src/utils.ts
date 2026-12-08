@@ -140,9 +140,45 @@ export function findClosestCurvePoint(
   targetDay: number,
 ): { x: number; y: number } | null {
   if (!curve || curve.length === 0) return null;
-  return curve.reduce((prev, curr) =>
-    Math.abs(curr.x - targetDay) < Math.abs(prev.x - targetDay) ? curr : prev
-  );
+  let lo = 0;
+  let hi = curve.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (curve[mid].x < targetDay) lo = mid + 1;
+    else hi = mid;
+  }
+  const cand = curve[lo];
+  if (lo > 0) {
+    const prev = curve[lo - 1];
+    if (Math.abs(prev.x - targetDay) <= Math.abs(cand.x - targetDay)) {
+      return prev;
+    }
+  }
+  return cand;
+}
+
+/** O(log n) slice of sorted daily price points within [startDays, endDays]. */
+export function sliceHistoricalPoints(
+  points: Array<{ x: number; y: number }>,
+  startDays: number,
+  endDays: number,
+): Array<{ x: number; y: number }> {
+  if (!points.length) return [];
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid].x < startDays) lo = mid + 1;
+    else hi = mid;
+  }
+  const startIdx = lo;
+  hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid].x <= endDays) lo = mid + 1;
+    else hi = mid;
+  }
+  return points.slice(startIdx, lo);
 }
 
 export function getNextTenYearEnds(latestDays: number): { year: number; days: number }[] {
@@ -767,6 +803,83 @@ export function standardizedLogResidualFromQ50(
   return raw;
 }
 
+export interface ModelCurveParams {
+  q50: { a: number; b: number };
+  residualQuantiles: Record<string, number>;
+  upsideDecay?: UpsideDecayParams;
+}
+
+function lookupResidualOffset(
+  residualQuantiles: Record<string, number>,
+  q: number,
+): number | undefined {
+  const direct = residualQuantiles[String(q)];
+  if (typeof direct === 'number') return direct;
+  for (const [k, v] of Object.entries(residualQuantiles)) {
+    if (Math.abs(Number(k) - q) < 1e-9 && typeof v === 'number') {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+/** Exact client-side evaluation of a parallel + asymmetric-upside-decay quantile price. */
+export function computeParallelPriceAtDay(
+  params: ModelCurveParams,
+  day: number,
+  quantile: number,
+): number | null {
+  if (!(day > 0)) return null;
+  const baseOffset = lookupResidualOffset(params.residualQuantiles, quantile);
+  if (baseOffset == null) return null;
+  const centralLog = params.q50.a + params.q50.b * Math.log10(day);
+  const isParallel =
+    Math.abs(quantile - 0.5) < 1e-9 ||
+    Math.abs(quantile - FLOOR_QUANTILE) < 1e-9 ||
+    baseOffset <= 0;
+  const offset = isParallel ? baseOffset : baseOffset * upsideScale(day, params.upsideDecay);
+  return Math.round(10 ** (centralLog + offset) * 100) / 100;
+}
+
+/** Generate parallel quantile curves locally from /parameters (zero network round-trips). */
+export function computeParallelCurvesLocal(
+  params: ModelCurveParams,
+  startDays: number,
+  endDays: number,
+  step: number,
+  quantiles: number[],
+): Record<string, Array<{ x: number; y: number }>> | null {
+  const s = Math.max(1, Math.floor(step));
+  const offsets: Array<{ key: string; q: number; offset: number; parallel: boolean }> = [];
+  for (const q of quantiles) {
+    const baseOffset = lookupResidualOffset(params.residualQuantiles, q);
+    if (baseOffset == null) return null;
+    const parallel =
+      Math.abs(q - 0.5) < 1e-9 ||
+      Math.abs(q - FLOOR_QUANTILE) < 1e-9 ||
+      baseOffset <= 0;
+    offsets.push({ key: String(q), q, offset: baseOffset, parallel });
+  }
+
+  const curves: Record<string, Array<{ x: number; y: number }>> = {};
+  for (const o of offsets) curves[o.key] = [];
+
+  const { a, b } = params.q50;
+  for (let d = startDays; d <= endDays; d += s) {
+    if (d <= 0) continue;
+    const centralLog = a + b * Math.log10(d);
+    const scale = upsideScale(d, params.upsideDecay);
+    for (const o of offsets) {
+      const off = o.parallel ? o.offset : o.offset * scale;
+      const y = Math.round(10 ** (centralLog + off) * 100) / 100;
+      curves[o.key].push({ x: d, y });
+    }
+  }
+  return curves;
+}
+
+const sortedResidualArrays = new WeakSet<number[]>();
+
 /** Build the full-history standardized log-residual reference distribution for empirical ranks. */
 export function buildLogResiduals(
   historicalPoints: Array<{ x: number; y: number }>,
@@ -777,17 +890,31 @@ export function buildLogResiduals(
     const residual = standardizedLogResidualFromQ50(p.x, p.y, model);
     if (residual != null) residuals.push(residual);
   }
+  residuals.sort((a, b) => a - b);
+  sortedResidualArrays.add(residuals);
   return residuals;
 }
 
 /** Empirical CDF rank using <= (same rule as backend get_current_position). */
 export function empiricalQuantileRank(referenceResiduals: number[], targetResidual: number): number {
-  if (!referenceResiduals.length) return 0;
+  const n = referenceResiduals.length;
+  if (!n) return 0;
+  if (sortedResidualArrays.has(referenceResiduals)) {
+    // O(log n) upper-bound binary search (matches np.searchsorted(..., side="right"))
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (referenceResiduals[mid] <= targetResidual) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo / n;
+  }
   let count = 0;
   for (const r of referenceResiduals) {
     if (r <= targetResidual) count++;
   }
-  return count / referenceResiduals.length;
+  return count / n;
 }
 
 /** Empirical power-law quantile rank for a price vs the full fitted residual distribution. */

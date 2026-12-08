@@ -1,3 +1,5 @@
+import { Chart } from './chart';
+
 /** Terminal Bloomberg palette — shared by charts and dynamically rendered UI. */
 export const terminal = {
   bg: '#0c0e12',
@@ -37,9 +39,8 @@ export const terminal = {
  * IBM Plex Mono for axes and tooltips, line-sample legends in muted ink.
  */
 export function applyChartDefaults(): void {
-  const ChartGlobal = (globalThis as any).Chart;
-  if (!ChartGlobal?.defaults) return;
-  const d = ChartGlobal.defaults;
+  const d = Chart?.defaults as any;
+  if (!d) return;
   d.font.family = "'IBM Plex Mono', ui-monospace, monospace";
   d.font.size = 10;
   d.color = terminal.textMuted;

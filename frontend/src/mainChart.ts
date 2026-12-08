@@ -1,3 +1,4 @@
+import { Chart } from './chart';
 import {
   daysToDate,
   formatPrice,
@@ -14,12 +15,12 @@ import {
 } from './utils';
 import { state, GENESIS, MS_PER_DAY, END_OF_2035_DAYS, CORR_WINDOWS, CORR_ASSET_COLORS } from './state';
 import {
-  fetchCurves,
-  fetchHistorical,
+  getParallelCurvesLocalOrFetch,
+  getHistoricalRangeShared,
   ensureQuantileRankContext,
+  getRequestedQuantiles,
 } from './api';
 import { showAppLoading, setChartLoading, updateRangeButtons } from './ui';
-import { getRequestedQuantiles } from './api';
 import { terminal as T, terminalChartBackgroundPlugin } from './theme';
 import { chartAnimationDuration, chartUpdateOptions } from './motion';
 
@@ -572,7 +573,7 @@ export function renderChart(curvesData: any, historicalData: any, startDays: num
       color: T.textDim,
       font: { family: "'IBM Plex Mono', monospace", size: 10 },
       padding: 6,
-      callback: (value: number) => formatPrice(value),
+      callback: (value: string | number) => formatPrice(Number(value)),
     },
   };
 
@@ -613,10 +614,10 @@ export function renderChart(curvesData: any, historicalData: any, startDays: num
               color: T.textDim,
               font: { family: "'IBM Plex Mono', monospace", size: 10 },
               values: timeTicks,
-              callback: function (value: number) {
+              callback: function (value: string | number) {
                 // Use the *live* scale bounds so range changes never emit stale labels.
                 const scale = (this as any).chart?.scales?.x;
-                return formatTimeTickLabel(value, scale?.min ?? startDays, scale?.max ?? endDays);
+                return formatTimeTickLabel(Number(value), scale?.min ?? startDays, scale?.max ?? endDays);
               },
             },
             // Force the exact tick positions we calculated (log-spaced for All, annual
@@ -660,7 +661,7 @@ export function renderChart(curvesData: any, historicalData: any, startDays: num
             titleFont: {
               family: "'IBM Plex Mono', monospace",
               size: isNarrowViewport ? 10 : 12,
-              weight: '600',
+              weight: 600,
             },
             bodyFont: {
               family: "'IBM Plex Mono', monospace",
@@ -725,16 +726,19 @@ export async function loadAndRender(range: 'all' | '5y' | '3y' | '1y') {
   const ranges = getVisibleRanges(range);
   const requestedQuantiles = getRequestedQuantiles();
 
-  setChartLoading('main-chart-loading', true, 'Loading power law chart and price data…');
+  const isWarm = state.fullHistoricalPoints.length > 0 && state.curveParams != null;
+  if (!isWarm) {
+    setChartLoading('main-chart-loading', true, 'Loading power law chart and price data…');
+  }
 
   try {
-    const [curvesData, historicalData] = await Promise.all([
-      fetchCurves(ranges.curveStart, ranges.curveEnd, 7, requestedQuantiles, true),
-      fetchHistorical(ranges.historyStart, ranges.historyEnd, 1),
+    const [curvesData, points] = await Promise.all([
+      getParallelCurvesLocalOrFetch(ranges.curveStart, ranges.curveEnd, 7, requestedQuantiles),
+      getHistoricalRangeShared(ranges.historyStart, ranges.historyEnd),
       ensureQuantileRankContext(),
     ]);
 
-    renderChart(curvesData, historicalData, ranges.curveStart, ranges.curveEnd);
+    renderChart(curvesData, { points }, ranges.curveStart, ranges.curveEnd);
     setChartLoading('main-chart-loading', false);
   } catch (err) {
     console.error(err);

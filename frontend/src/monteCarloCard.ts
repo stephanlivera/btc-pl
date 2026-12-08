@@ -1,3 +1,4 @@
+import { Chart } from './chart';
 import {
   daysToDate,
   formatPrice,
@@ -5,7 +6,7 @@ import {
   yearLabelForTickDay,
 } from './utils';
 import { state } from './state';
-import { fetchMonteCarloCalibration } from './api';
+import { fetchMonteCarloCalibration, getHistoricalRangeShared } from './api';
 import { setChartLoading } from './ui';
 import { chartAnimationDuration } from './motion';
 import { terminal as T, terminalUi as tu, terminalChartBackgroundPlugin } from './theme';
@@ -473,9 +474,6 @@ function renderMonteCarloChart(result: EnsembleResult) {
   const yLimits = mcYLimits(limitValues);
   const desiredXTicks = mcTimeTicks(firstX, lastX);
 
-  const ChartCtor = (window as any).Chart;
-  if (!ChartCtor) return;
-
   if (state.monteCarloChart) {
     state.monteCarloChart.data.datasets = datasets;
     state.monteCarloChart.options.scales.x.min = firstX;
@@ -487,7 +485,7 @@ function renderMonteCarloChart(result: EnsembleResult) {
     return;
   }
 
-  state.monteCarloChart = new ChartCtor(canvas, {
+  state.monteCarloChart = new Chart(canvas, {
     type: 'line',
     plugins: [terminalChartBackgroundPlugin],
     data: { datasets },
@@ -506,7 +504,7 @@ function renderMonteCarloChart(result: EnsembleResult) {
           ticks: {
             color: T.textDim,
             font: { family: "'IBM Plex Mono', monospace", size: 10 },
-            callback: (value: number) => yearLabelForTickDay(value),
+            callback: (value: string | number) => yearLabelForTickDay(Number(value)),
           },
           afterBuildTicks: (axis: any) => {
             const desired = (axis.chart as any)._desiredXTicks ?? desiredXTicks;
@@ -524,7 +522,7 @@ function renderMonteCarloChart(result: EnsembleResult) {
           ticks: {
             color: T.textDim,
             font: { family: "'IBM Plex Mono', monospace", size: 10 },
-            callback: (value: number) => formatPrice(value),
+            callback: (value: string | number) => formatPrice(Number(value)),
           },
         },
       },
@@ -550,7 +548,7 @@ function renderMonteCarloChart(result: EnsembleResult) {
           filter: (item: { dataset?: { label?: string } }) =>
             !String(item.dataset?.label ?? '').startsWith('_'),
           callbacks: {
-            title: (items: Array<{ parsed?: { x?: number } }>) => {
+            title: (items: Array<{ parsed?: { x?: number | null } }>) => {
               const x = items[0]?.parsed?.x;
               if (x == null) return '';
               return daysToDate(x).toLocaleDateString('en-US', {
@@ -559,7 +557,7 @@ function renderMonteCarloChart(result: EnsembleResult) {
                 day: 'numeric',
               });
             },
-            label: (item: { dataset?: { label?: string }; parsed?: { y?: number } }) => {
+            label: (item: { dataset?: { label?: string }; parsed?: { y?: number | null } }) => {
               const y = item.parsed?.y;
               if (y == null) return '';
               return `${item.dataset?.label}: ${formatPrice(y)}`;
@@ -646,7 +644,14 @@ export async function loadMonteCarloCard() {
   setChartLoading('mc-chart-loading', true, 'Loading residual calibration…');
 
   try {
-    const calib = await fetchMonteCarloCalibration();
+    const histStart = Math.max(1, state.currentLatestDays - Math.round(2.75 * 365.25));
+    const [calib, sharedHistory] = await Promise.all([
+      fetchMonteCarloCalibration({ includeResiduals: false, includeHistory: false }),
+      getHistoricalRangeShared(histStart, state.currentLatestDays).catch(() => []),
+    ]);
+    if (!calib.history?.points?.length && sharedHistory.length) {
+      calib.history = { points: sharedHistory };
+    }
     mc.calibration = calib;
     populateCalibrationHints(calib);
     runSimulation();

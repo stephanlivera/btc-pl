@@ -1,8 +1,11 @@
 import {
   buildLogResiduals,
+  computeParallelCurvesLocal,
+  FLOOR_QUANTILE,
+  sliceHistoricalPoints,
+  type ModelCurveParams,
 } from './utils';
-import { state, GENESIS, MS_PER_DAY, END_OF_2035_DAYS, CORR_WINDOWS, CORR_ASSET_COLORS } from './state';
-import { FLOOR_QUANTILE } from './utils';
+import { state, GENESIS, MS_PER_DAY } from './state';
 
 // --- API Helpers ---
 
@@ -61,36 +64,36 @@ export async function fetchModelStats() {
   return res.json();
 }
 
-export async function fetchMonteCarloCalibration() {
-  const res = await fetch('/api/monte-carlo/calibration');
+export async function fetchMonteCarloCalibration(opts?: {
+  includeResiduals?: boolean;
+  includeHistory?: boolean;
+}) {
+  const includeResiduals = opts?.includeResiduals ?? false;
+  const includeHistory = opts?.includeHistory ?? false;
+  const url = `/api/monte-carlo/calibration?include_residuals=${includeResiduals}&include_history=${includeHistory}`;
+  const res = await fetch(url);
   if (!res.ok) throw new Error(`Backend error: ${res.status}`);
   return res.json();
 }
 
-/**
- * Load Q50 coefficients + full-history residuals for tooltip / snapshot quantile ranks.
- *
- * Residuals must cover the same sample as backend `_log_residuals` (all fitted CSV days).
- * Starting at day 800 was truncating early history and could shift today's rank
- * (e.g. backend Q3 vs client Q2) relative to Time Spent Below Quantile.
- */
-export async function ensureQuantileRankContext() {
-  const cacheKey = `${state.currentLatestDays}:${state.currentDataEndDate ?? ''}`;
-  if (state.quantileContextKey === cacheKey && state.fullLogResiduals.length > 0 && state.q50Model) {
-    return;
-  }
+// --- Deduplicated in-memory caches (shared across cards & chart controls) ---
 
-  const [paramsData, histData] = await Promise.all([
-    fetchModelParameters(),
-    // start_days=0 → full sample from first available close (backend fit range)
-    fetchHistorical(0, state.currentLatestDays, 1),
-  ]);
+let parametersPromise: Promise<any> | null = null;
+let parametersKey: string | null = null;
+let fullHistoricalPromise: Promise<Array<{ x: number; y: number }>> | null = null;
+let fullHistoricalKey: string | null = null;
+let currentPositionPromise: Promise<any> | null = null;
+let currentPositionKey: string | null = null;
 
+function dataVersionKey(): string {
+  return `${state.currentLatestDays}:${state.currentDataEndDate ?? ''}`;
+}
+
+function parseCurveParams(paramsData: any): ModelCurveParams | null {
   const q50 = paramsData?.parameters?.[0.5] ?? paramsData?.parameters?.['0.5'];
   if (!q50 || typeof q50.a !== 'number' || typeof q50.b !== 'number') {
-    throw new Error('Q50 model parameters unavailable from /parameters');
+    return null;
   }
-
   const ud = paramsData?.upside_decay;
   const upsideDecay =
     ud &&
@@ -103,9 +106,146 @@ export async function ensureQuantileRankContext() {
           minScale: ud.min_scale,
         }
       : undefined;
+  const rawRq = paramsData?.residual_quantiles ?? {};
+  const residualQuantiles: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawRq)) {
+    if (typeof v === 'number') residualQuantiles[String(k)] = v;
+  }
+  return {
+    q50: { a: q50.a, b: q50.b },
+    residualQuantiles,
+    upsideDecay,
+  };
+}
 
-  state.q50Model = { intercept: q50.a, slope: q50.b, upsideDecay };
-  state.fullLogResiduals = buildLogResiduals(histData?.points ?? [], state.q50Model);
+export function fetchModelParametersShared(): Promise<any> {
+  const key = dataVersionKey();
+  if (!parametersPromise || parametersKey !== key) {
+    parametersKey = key;
+    parametersPromise = fetchModelParameters()
+      .then((data) => {
+        const parsed = parseCurveParams(data);
+        if (parsed) {
+          state.curveParams = parsed;
+          state.q50Model = {
+            intercept: parsed.q50.a,
+            slope: parsed.q50.b,
+            upsideDecay: parsed.upsideDecay,
+          };
+        }
+        return data;
+      })
+      .catch((err) => {
+        parametersPromise = null;
+        throw err;
+      });
+  }
+  return parametersPromise;
+}
+
+/**
+ * Fetch the full daily price history ONCE in compact columnar format and slice in memory
+ * for every card, chart range, CAGR table, glance stats, and Monte Carlo history.
+ */
+export function fetchFullHistoricalShared(): Promise<Array<{ x: number; y: number }>> {
+  const key = dataVersionKey();
+  if (fullHistoricalKey === key && state.fullHistoricalPoints.length > 0) {
+    return Promise.resolve(state.fullHistoricalPoints);
+  }
+  if (!fullHistoricalPromise || fullHistoricalKey !== key) {
+    fullHistoricalKey = key;
+    const url = `/api/historical?start_days=0&end_days=${state.currentLatestDays}&step=1&format=compact`;
+    fullHistoricalPromise = fetch(url)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Backend error: ${res.status}`);
+        const data = await res.json();
+        let points: Array<{ x: number; y: number }>;
+        if (Array.isArray(data?.days) && Array.isArray(data?.closes)) {
+          const n = Math.min(data.days.length, data.closes.length);
+          points = new Array(n);
+          for (let i = 0; i < n; i++) {
+            points[i] = { x: data.days[i], y: data.closes[i] };
+          }
+        } else {
+          points = data?.points ?? [];
+        }
+        state.fullHistoricalPoints = points;
+        return points;
+      })
+      .catch((err) => {
+        fullHistoricalPromise = null;
+        throw err;
+      });
+  }
+  return fullHistoricalPromise;
+}
+
+export async function getHistoricalRangeShared(
+  startDays: number,
+  endDays: number,
+): Promise<Array<{ x: number; y: number }>> {
+  const all = await fetchFullHistoricalShared();
+  return sliceHistoricalPoints(all, startDays, endDays);
+}
+
+export function fetchCurrentPositionShared(): Promise<any> {
+  const key = dataVersionKey();
+  if (!currentPositionPromise || currentPositionKey !== key) {
+    currentPositionKey = key;
+    currentPositionPromise = fetchCurrentPosition().catch((err) => {
+      currentPositionPromise = null;
+      throw err;
+    });
+  }
+  return currentPositionPromise;
+}
+
+/**
+ * Compute parallel quantile curves client-side from cached /parameters (0 network calls),
+ * falling back to GET /curves if any requested quantile offset isn't cached.
+ */
+export async function getParallelCurvesLocalOrFetch(
+  startDays: number,
+  endDays: number,
+  step: number,
+  quantiles: number[],
+): Promise<{ curves: Record<string, Array<{ x: number; y: number }>> }> {
+  await fetchModelParametersShared();
+  if (state.curveParams) {
+    const local = computeParallelCurvesLocal(
+      state.curveParams,
+      startDays,
+      endDays,
+      step,
+      quantiles,
+    );
+    if (local) {
+      return { curves: local };
+    }
+  }
+  return fetchCurves(startDays, endDays, step, quantiles, true);
+}
+
+/**
+ * Load Q50 coefficients + full-history residuals for tooltip / snapshot quantile ranks.
+ * Reuses the single shared /parameters and full /historical fetches (zero extra network calls).
+ */
+export async function ensureQuantileRankContext() {
+  const cacheKey = dataVersionKey();
+  if (state.quantileContextKey === cacheKey && state.fullLogResiduals.length > 0 && state.q50Model) {
+    return;
+  }
+
+  const [, allPoints] = await Promise.all([
+    fetchModelParametersShared(),
+    fetchFullHistoricalShared(),
+  ]);
+
+  if (!state.q50Model) {
+    throw new Error('Q50 model parameters unavailable from /parameters');
+  }
+
+  state.fullLogResiduals = buildLogResiduals(allPoints, state.q50Model);
   state.quantileContextKey = cacheKey;
 }
 

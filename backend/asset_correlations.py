@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+import threading
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -47,6 +48,9 @@ class AssetCorrelationModel:
         self.btc_path = Path(btc_path)
         self.returns_df: Optional[pd.DataFrame] = None
         self.data_end_date: Optional[str] = None
+        self._lock = threading.Lock()
+        self._current_cache: Dict[Tuple[int, ...], List[dict]] = {}
+        self._summary_cache: Dict[Tuple[int, int], dict] = {}
 
     def load(self) -> pd.DataFrame:
         if not self.btc_path.exists():
@@ -79,17 +83,25 @@ class AssetCorrelationModel:
 
         self.returns_df = returns
         self.data_end_date = returns.index[-1].strftime("%Y-%m-%d")
+        self._current_cache = {}
+        self._summary_cache = {}
         return returns
 
     def ensure_loaded(self) -> pd.DataFrame:
-        if self.returns_df is None:
-            return self.load()
-        return self.returns_df
+        if self.returns_df is not None:
+            return self.returns_df
+        with self._lock:
+            if self.returns_df is None:
+                return self.load()
+            return self.returns_df
 
     def reload(self) -> pd.DataFrame:
-        self.returns_df = None
-        self.data_end_date = None
-        return self.load()
+        with self._lock:
+            self.returns_df = None
+            self.data_end_date = None
+            self._current_cache = {}
+            self._summary_cache = {}
+            return self.load()
 
     @staticmethod
     def _rolling_corr(btc_returns: pd.Series, asset_returns: pd.Series, window: int) -> pd.Series:
@@ -98,7 +110,13 @@ class AssetCorrelationModel:
     def get_current_correlations(self, windows: Optional[List[int]] = None) -> List[dict]:
         returns = self.ensure_loaded()
         windows = windows or DEFAULT_WINDOWS
+        key = tuple(int(w) for w in windows)
+        cached = self._current_cache.get(key)
+        if cached is not None:
+            return cached
+
         btc = returns["btc"]
+        n = len(returns)
         rows: List[dict] = []
 
         for asset_id, meta in ASSET_DEFINITIONS.items():
@@ -110,10 +128,13 @@ class AssetCorrelationModel:
                 "windows": {},
             }
             for w in windows:
-                corr_series = self._rolling_corr(btc, series, w)
-                val = corr_series.iloc[-1] if len(corr_series) else np.nan
+                if n < w:
+                    val = np.nan
+                else:
+                    val = btc.iloc[-w:].corr(series.iloc[-w:])
                 entry["windows"][str(w)] = None if pd.isna(val) else round(float(val), 4)
             rows.append(entry)
+        self._current_cache[key] = rows
         return rows
 
     def get_correlation_series(
@@ -146,7 +167,11 @@ class AssetCorrelationModel:
 
     def get_summary(self, window: int = 90, step: int = 7) -> dict:
         returns = self.ensure_loaded()
-        return {
+        cache_key = (int(window), int(step))
+        cached = self._summary_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        summary = {
             "meta": {
                 "data_end_date": self.data_end_date,
                 "observations": int(len(returns)),
@@ -161,3 +186,5 @@ class AssetCorrelationModel:
             "current": self.get_current_correlations(),
             "series": self.get_correlation_series(window=window, step=step),
         }
+        self._summary_cache[cache_key] = summary
+        return summary

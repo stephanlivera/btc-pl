@@ -1,3 +1,4 @@
+import { Chart } from './chart';
 import {
   daysToDate,
   dateToDays,
@@ -27,6 +28,7 @@ import {
   computePointQuantileRank,
   buildLogResiduals,
   formatReturnPct,
+  computeParallelPriceAtDay,
   computeBitcoinGlancePriceStats,
   rsiContextLabel,
   buildFitStrengthColoredSegments,
@@ -43,10 +45,11 @@ import {
 import { state, GENESIS, MS_PER_DAY, END_OF_2035_DAYS, CORR_WINDOWS, CORR_ASSET_COLORS } from './state';
 import {
   fetchCurves,
-  fetchHistorical,
-  fetchCurrentPosition,
+  fetchCurrentPositionShared,
+  fetchModelParametersShared,
   fetchModelStats,
   fetchFloorSummary,
+  getHistoricalRangeShared,
   cacheCurrentPosition,
 } from './api';
 import { skeletonTableRows, setChartLoading } from './ui';
@@ -57,7 +60,7 @@ import { terminal as T, terminalUi as tu, terminalChartBackgroundPlugin } from '
 /** Loads GET /current once and renders the verdict block (headline, figures, position rail). */
 export async function loadTimeBelowQuantileCard() {
   try {
-    const data = await fetchCurrentPosition();
+    const data = await fetchCurrentPositionShared();
     const pos = data.position || {};
     cacheCurrentPosition(pos);
     if (!data.time_below_quantile) {
@@ -107,30 +110,42 @@ export async function loadYearEndProjections() {
     headHtml += `<th class="text-right font-normal px-4 py-2">${col.headerLabel}</th>`;
   });
   tableHead.innerHTML = headHtml;
-  tableBody.innerHTML = skeletonTableRows(colCount);
+  if (!state.curveParams) {
+    tableBody.innerHTML = skeletonTableRows(colCount);
+  }
 
   const yearEnds = getNextTenYearEnds(state.currentLatestDays);
-  const startDays = yearEnds[0].days - 100;
-  const endDays = yearEnds[yearEnds.length - 1].days + 100;
-
-  const quantilesToFetch = projectionColumns.map((col) => col.quantile).sort((a, b) => a - b);
 
   try {
-    const curvesData = await fetchCurves(startDays, endDays, 1, quantilesToFetch, true);
-    const curves = curvesData?.curves ?? {};
+    await fetchModelParametersShared();
+    const curveParams = state.curveParams;
+    let fallbackCurves: Record<string, Array<{ x: number; y: number }>> | null = null;
+
+    if (
+      !curveParams ||
+      tableColumns.some((col) => computeParallelPriceAtDay(curveParams, yearEnds[0].days, col.quantile) == null)
+    ) {
+      const startDays = yearEnds[0].days - 100;
+      const endDays = yearEnds[yearEnds.length - 1].days + 100;
+      const quantilesToFetch = projectionColumns.map((col) => col.quantile).sort((a, b) => a - b);
+      const curvesData = await fetchCurves(startDays, endDays, 1, quantilesToFetch, true);
+      fallbackCurves = curvesData?.curves ?? {};
+    }
 
     let rowsHtml = '';
 
     for (const { year, days: targetDay } of yearEnds) {
       const cells: string[] = [];
       tableColumns.forEach((col) => {
-        const point = findClosestCurvePoint(curves[parseFloat(col.key)], targetDay);
+        const price = fallbackCurves
+          ? findClosestCurvePoint(fallbackCurves[col.key] ?? (fallbackCurves as any)[parseFloat(col.key)], targetDay)?.y ?? null
+          : computeParallelPriceAtDay(curveParams!, targetDay, col.quantile);
         cells.push(`
           <td
             class="px-4 py-2 text-right font-mono ${col.color} ${col.cellClass}"
             data-quantile="${col.quantile}"
           >
-            ${point ? formatPrice(point.y) : '—'}
+            ${price != null ? formatPrice(price) : '—'}
           </td>
         `);
       });
@@ -154,17 +169,14 @@ export async function loadYearEndProjections() {
 
 export async function fetchRecentHistoricalForStats() {
   // Full history from ~2011 for ATH accuracy, 200-week MA, and long-horizon context.
-  const startDays = 800;
-  const hist = await fetchHistorical(startDays, state.currentLatestDays, 1);
-  return hist.points || [];
+  return getHistoricalRangeShared(800, state.currentLatestDays);
 }
 
 export async function fetchHistoricalForCAGR() {
   // Need ~10 years + buffer for 10y CAGR
   const lookbackDays = Math.round(10 * 365.25) + 200;
   const startDays = Math.max(1, Math.floor(state.currentLatestDays - lookbackDays));
-  const hist = await fetchHistorical(startDays, state.currentLatestDays, 1);
-  return hist.points || [];
+  return getHistoricalRangeShared(startDays, state.currentLatestDays);
 }
 
 export function computeBitcoinCAGRs(points: Array<{ x: number; y: number }>) {
@@ -234,11 +246,7 @@ export async function loadBitcoinStatsCard() {
 
   try {
     const asOfDate = state.currentDataEndDate ?? '';
-    const [points, posData] = await Promise.all([
-      fetchRecentHistoricalForStats(),
-      fetchCurrentPosition(),
-    ]);
-    cacheCurrentPosition(posData?.position);
+    const points = await fetchRecentHistoricalForStats();
 
     const stats = computeBitcoinGlancePriceStats(points, asOfDate);
     if (!stats) {
@@ -419,8 +427,8 @@ function renderAssetCorrelationsChart(data: any) {
           ticks: {
             color: T.textDim,
             font: { size: 10 },
-            callback: function (value: number) {
-              return formatTimeTickLabel(value as number, firstX, lastX);
+            callback: function (value: string | number) {
+              return formatTimeTickLabel(Number(value), firstX, lastX);
             },
           },
           afterBuildTicks: (axis: any) => {
@@ -442,7 +450,7 @@ function renderAssetCorrelationsChart(data: any) {
             color: T.textDim,
             font: { size: 10 },
             stepSize: 0.25,
-            callback: (v: number) => (v > 0 ? '+' : '') + Number(v).toFixed(2),
+            callback: (v: string | number) => (Number(v) > 0 ? '+' : '') + Number(v).toFixed(2),
           },
         },
       },
@@ -581,12 +589,21 @@ export async function loadAssetCorrelationsCard() {
 
   tableBody.innerHTML = skeletonTableRows(5);
 
+  const corrCacheByWindow = new Map<number, any>();
+
+  const loadWindowData = async (w: number) => {
+    const cached = corrCacheByWindow.get(w);
+    if (cached) return cached;
+    const fetched = await fetchCorrelations(w, 7);
+    corrCacheByWindow.set(w, fetched);
+    return fetched;
+  };
+
   const refreshChart = async () => {
-    setChartLoading('corr-chart-loading', true, 'Updating correlations…');
+    const hasCached = corrCacheByWindow.has(state.corrWindow);
+    if (!hasCached) setChartLoading('corr-chart-loading', true, 'Updating correlations…');
     try {
-      if (!state.corrDataCache || state.corrDataCache.meta?.chart_window !== state.corrWindow) {
-        state.corrDataCache = await fetchCorrelations(state.corrWindow, 7);
-      }
+      state.corrDataCache = await loadWindowData(state.corrWindow);
       populateAssetCorrelationsTable(state.corrDataCache);
       if (dateEl && state.corrDataCache.meta?.data_end_date) {
         dateEl.textContent = `(through ${state.corrDataCache.meta.data_end_date})`;
@@ -604,7 +621,7 @@ export async function loadAssetCorrelationsCard() {
 
   setChartLoading('corr-chart-loading', true);
   try {
-    state.corrDataCache = await fetchCorrelations(state.corrWindow, 7);
+    state.corrDataCache = await loadWindowData(state.corrWindow);
     populateAssetCorrelationsTable(state.corrDataCache);
     if (dateEl && state.corrDataCache.meta?.data_end_date) {
       dateEl.textContent = `(through ${state.corrDataCache.meta.data_end_date})`;
@@ -664,8 +681,8 @@ function buildFitStrengthXScale(firstX: number, lastX: number) {
     ticks: {
       color: T.textDim,
       font: { size: 10 },
-      callback: function (value: number) {
-        return formatTimeTickLabel(value as number, firstX, lastX);
+      callback: function (value: string | number) {
+        return formatTimeTickLabel(Number(value), firstX, lastX);
       },
     },
     afterBuildTicks: (axis: any) => {
@@ -686,6 +703,8 @@ function renderFitStrengthBetaChart(points: ExpandingFitPoint[]) {
   }
 
   const datasets = buildR2ColoredSegmentDatasets(points, 'beta');
+  const pointsByX = new Map<number, ExpandingFitPoint>();
+  for (const p of points) pointsByX.set(p.x, p);
   const firstX = points[0].x;
   const lastX = points[points.length - 1].x;
   const betaValues = points.map(p => p.beta);
@@ -715,8 +734,7 @@ function renderFitStrengthBetaChart(points: ExpandingFitPoint[]) {
               return yearLabelForTickDay(day);
             },
             label: (ctx: any) => {
-              const idx = points.findIndex(p => p.x === ctx.parsed.x);
-              const pt = idx >= 0 ? points[idx] : null;
+              const pt = pointsByX.get(ctx.parsed.x) ?? null;
               const beta = ctx.parsed.y?.toFixed(3) ?? '—';
               const r2 = pt ? pt.ols_r2.toFixed(4) : '—';
               return [`β = ${beta}`, `R² = ${r2}`];
@@ -738,7 +756,7 @@ function renderFitStrengthBetaChart(points: ExpandingFitPoint[]) {
           ticks: {
             color: T.textDim,
             font: { size: 10 },
-            callback: (v: number) => Number(v).toFixed(1),
+            callback: (v: string | number) => Number(v).toFixed(1),
           },
         },
       },
@@ -802,7 +820,7 @@ function renderFitStrengthR2Chart(points: ExpandingFitPoint[]) {
           ticks: {
             color: T.textDim,
             font: { size: 10 },
-            callback: (v: number) => Number(v).toFixed(2),
+            callback: (v: string | number) => Number(v).toFixed(2),
           },
         },
       },
@@ -1179,7 +1197,7 @@ function renderFloorRatioChart(series: Array<{ x: number; y: number }>) {
             color: T.textDim,
             font: mono,
             maxRotation: 0,
-            callback: (value: number) => yearLabelForTickDay(value),
+            callback: (value: string | number) => yearLabelForTickDay(Number(value)),
           },
           afterBuildTicks: (axis: any) => {
             if (xTicks.length > 0) axis.ticks = xTicks.map((value: number) => ({ value }));
@@ -1191,7 +1209,7 @@ function renderFloorRatioChart(series: Array<{ x: number; y: number }>) {
           max: yMax,
           grid: { color: T.grid },
           border: { display: false },
-          ticks: { color: T.textDim, font: mono, callback: (value: number) => `${value}×` },
+          ticks: { color: T.textDim, font: mono, callback: (value: string | number) => `${value}×` },
           afterBuildTicks: (axis: any) => {
             const ladder = getLogLadderTicks(axis.min, axis.max);
             if (ladder.length >= 3) axis.ticks = ladder.map((value: number) => ({ value }));
@@ -1205,7 +1223,7 @@ function renderFloorRatioChart(series: Array<{ x: number; y: number }>) {
           borderColor: T.tooltipBorder,
           borderWidth: 1,
           displayColors: false,
-          titleFont: { family: "'IBM Plex Mono', monospace", size: 11, weight: '600' },
+          titleFont: { family: "'IBM Plex Mono', monospace", size: 11, weight: 600 },
           bodyFont: { family: "'IBM Plex Mono', monospace", size: 11 },
           callbacks: {
             title: (items: any[]) =>

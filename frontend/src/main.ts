@@ -2,6 +2,8 @@
 import './terminal-bloomberg.css';
 import {
   fetchLatestDataDay,
+  fetchModelParametersShared,
+  fetchCurrentPositionShared,
   updateDataFreshnessDisplay,
 } from './api';
 import {
@@ -175,6 +177,30 @@ function setupControls() {
   updateFloorToggle();
 }
 
+function deferUntilNearViewport(elementId: string, loader: () => Promise<void>) {
+  const el = document.getElementById(elementId);
+  if (!el || typeof IntersectionObserver === 'undefined') {
+    void loader();
+    return;
+  }
+  let started = false;
+  const run = () => {
+    if (started) return;
+    started = true;
+    observer.disconnect();
+    void loader();
+  };
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        run();
+      }
+    },
+    { rootMargin: '500px 0px' },
+  );
+  observer.observe(el);
+}
+
 async function init() {
   applyChartDefaults();
   initMotion();
@@ -182,28 +208,40 @@ async function init() {
   setupControls();
   showAppLoading('Connecting to analysis server…');
 
+  // Kick off /health, /parameters, and /current concurrently (no serial waterfall).
+  const paramsWarm = fetchModelParametersShared().catch(() => null);
+  const currentWarm = fetchCurrentPositionShared().catch(() => null);
+
   await fetchLatestDataDay();
   updateDataFreshnessDisplay();
   setAppLoadingMessage('Loading power law chart and price data…');
 
-  await loadAndRender('5y');
-  startLivePolling();
-
-  setAppLoadingMessage('Loading analysis panels…');
-
+  // Above-the-fold + fast client-computed cards run in parallel immediately.
   await Promise.allSettled([
-    loadYearEndProjections(),
-    loadFloorCard(),
+    paramsWarm,
+    currentWarm,
+    loadAndRender('5y'),
     loadTimeBelowQuantileCard(),
+    loadYearEndProjections(),
     loadBitcoinStatsCard(),
     loadBitcoinCAGRCard(),
-    loadAssetCorrelationsCard(),
-    loadFitStrengthCard(),
-    loadFalsifiabilityCard(),
-    loadMonteCarloCard(),
   ]);
 
   hideAppLoading();
+  startLivePolling();
+
+  // Below-the-fold analysis panels load lazily as the user approaches them.
+  deferUntilNearViewport('floor-card', loadFloorCard);
+  deferUntilNearViewport('asset-correlations-card', loadAssetCorrelationsCard);
+  let statsPanelsStarted = false;
+  const loadStatsPanelsOnce = async () => {
+    if (statsPanelsStarted) return;
+    statsPanelsStarted = true;
+    await Promise.allSettled([loadFitStrengthCard(), loadFalsifiabilityCard()]);
+  };
+  deferUntilNearViewport('fit-strength-card', loadStatsPanelsOnce);
+  deferUntilNearViewport('falsifiability-card', loadStatsPanelsOnce);
+  deferUntilNearViewport('monte-carlo-card', loadMonteCarloCard);
 }
 
 init();

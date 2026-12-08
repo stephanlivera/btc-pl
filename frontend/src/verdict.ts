@@ -1,4 +1,4 @@
-import { fetchCurves } from './api';
+import { getParallelCurvesLocalOrFetch } from './api';
 import { state } from './state';
 import { FLOOR_QUANTILE, formatPrice } from './utils';
 
@@ -153,12 +153,12 @@ export async function renderVerdict(pos: VerdictPosition, timeBelow: VerdictTime
     : `${timeBelow.days_at_or_below.toLocaleString('en-US')} of ${timeBelow.total_days.toLocaleString('en-US')} daily closes`;
   setText('verdict-time-below-sub', timeBelowSub);
 
-  // Rail levels come from the same /curves endpoint as the chart (no model math in the browser).
+  // Rail levels come from the same power-law parameters as the chart (0 extra network calls).
   const rail = document.getElementById('verdict-rail');
   if (!rail) return;
   try {
     const day = state.currentLatestDays;
-    const data = await fetchCurves(day, day, 1, RAIL_QUANTILES, true);
+    const data = await getParallelCurvesLocalOrFetch(day, day, 1, RAIL_QUANTILES);
     const levels: RailLevel[] = RAIL_QUANTILES.map((quantile) => ({
       quantile,
       price: data?.curves?.[String(quantile)]?.[0]?.y ?? 0,

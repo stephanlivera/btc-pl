@@ -191,7 +191,7 @@ export function downsampleIndices(nSteps: number, outputStep: number): number[] 
   return idx;
 }
 
-export function percentile(sorted: number[], p: number): number {
+export function percentile(sorted: ArrayLike<number>, p: number): number {
   if (sorted.length === 0) return NaN;
   const idx = (sorted.length - 1) * p;
   const lo = Math.floor(idx);
@@ -243,22 +243,34 @@ export function simulateEnsemble(config: SimulateConfig): EnsembleResult {
   const trendRng = useTrendUncertainty ? mulberry32((seed ^ 0x9e3779b9) >>> 0) : null;
   const outIdx = downsampleIndices(nSteps, outputStep);
   const outLen = outIdx.length;
-  const idxSet = new Map<number, number>();
-  outIdx.forEach((step, i) => idxSet.set(step, i));
 
-  const columns: number[][] = Array.from({ length: outLen }, () => new Array(nPaths));
+  const days = new Array<number>(outLen);
+  const logDaysOut = new Float64Array(outLen);
+  const trend = new Array<number>(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const d = startDays + outIdx[i];
+    days[i] = d;
+    const ld = Math.log10(d);
+    logDaysOut[i] = ld;
+    trend[i] = 10 ** (q50a + q50b * ld);
+  }
+
+  const columns: Float64Array[] = Array.from({ length: outLen }, () => new Float64Array(nPaths));
   const sampleIdx = samplePathIndices(nPaths, samplePathCount);
-  const sampleLookup = new Map<number, number>();
-  sampleIdx.forEach((pathI, i) => sampleLookup.set(pathI, i));
-  const samplePaths: number[][] = sampleIdx.map(() => new Array(outLen));
-  const terminal: number[] = new Array(nPaths);
+  const sampleLookup = new Int32Array(nPaths).fill(-1);
+  for (let i = 0; i < sampleIdx.length; i++) sampleLookup[sampleIdx[i]] = i;
+  const samplePaths: number[][] = sampleIdx.map(() => new Array<number>(outLen));
+  const terminal = new Float64Array(nPaths);
 
   const phi = kappa > 0 ? Math.exp(-kappa * dt) : 1;
   const stepSigma = kappa > 0 ? sigma * Math.sqrt((1 - phi * phi) / (2 * kappa)) : sigma * Math.sqrt(dt);
+  const drift = mu * (1 - phi);
+  const logStartDays = Math.log10(startDays);
   const spotAnchor =
-    spotPrice > 0 ? spotPrice : 10 ** (q50LogPrice(q50a, q50b, startDays) + r0);
+    spotPrice > 0 ? spotPrice : 10 ** (q50a + q50b * logStartDays + r0);
   const logSpot = Math.log10(Math.max(spotAnchor, 0.01));
-  const trendAt = (day: number) => q50Price(q50a, q50b, day);
+  const clampedSpot = Math.max(0.01, spotAnchor);
+  const isStudentT = shock === 'student_t';
 
   for (let p = 0; p < nPaths; p++) {
     let aPath = q50a;
@@ -268,43 +280,48 @@ export function simulateEnsemble(config: SimulateConfig): EnsembleResult {
       const pair = trendSamples[Math.floor(trendRng() * trendSamples.length)];
       aPath = pair[0];
       bPath = pair[1];
-      r = logSpot - q50LogPrice(aPath, bPath, startDays);
+      r = logSpot - (aPath + bPath * logStartDays);
     }
+    const sampleSlot = sampleLookup[p];
+    let nextCol = 0;
+    let nextStep = outIdx[0];
+
     for (let t = 0; t <= nSteps; t++) {
-      const outCol = idxSet.get(t);
-      if (outCol !== undefined) {
-        const day = startDays + t;
+      if (t === nextStep) {
         const price =
           t === 0 && useTrendUncertainty
-            ? Math.max(0.01, spotAnchor)
-            : Math.max(0.01, 10 ** (q50LogPrice(aPath, bPath, day) + r));
-        columns[outCol][p] = price;
-        const s = sampleLookup.get(p);
-        if (s !== undefined) samplePaths[s][outCol] = price;
+            ? clampedSpot
+            : Math.max(0.01, 10 ** (aPath + bPath * logDaysOut[nextCol] + r));
+        columns[nextCol][p] = price;
+        if (sampleSlot !== -1) samplePaths[sampleSlot][nextCol] = price;
         if (t === nSteps) terminal[p] = price;
+        nextCol += 1;
+        nextStep = nextCol < outLen ? outIdx[nextCol] : -1;
       }
       if (t === nSteps) break;
-      const z = sampleShock(rng, shock, studentDf);
-      r = mu + (r - mu) * phi + stepSigma * z;
-      if (softFloor) r = applySoftFloor(r, floorValue);
+      const z = isStudentT ? studentT(rng, studentDf) : gaussian(rng);
+      r = drift + r * phi + stepSigma * z;
+      if (softFloor && r < floorValue) {
+        r = 2 * floorValue - r;
+        if (r < floorValue) r = floorValue;
+      }
     }
   }
 
-  const days = outIdx.map((t) => startDays + t);
-  const trend = days.map((d) => trendAt(d));
-  const median: number[] = [];
-  const q10: number[] = [];
-  const q25: number[] = [];
-  const q75: number[] = [];
-  const q90: number[] = [];
+  const median: number[] = new Array(outLen);
+  const q10: number[] = new Array(outLen);
+  const q25: number[] = new Array(outLen);
+  const q75: number[] = new Array(outLen);
+  const q90: number[] = new Array(outLen);
 
   for (let i = 0; i < outLen; i++) {
-    const sorted = columns[i].slice().sort((a, b) => a - b);
-    q10.push(percentile(sorted, 0.1));
-    q25.push(percentile(sorted, 0.25));
-    median.push(percentile(sorted, 0.5));
-    q75.push(percentile(sorted, 0.75));
-    q90.push(percentile(sorted, 0.9));
+    const col = columns[i];
+    col.sort();
+    q10[i] = percentile(col, 0.1);
+    q25[i] = percentile(col, 0.25);
+    median[i] = percentile(col, 0.5);
+    q75[i] = percentile(col, 0.75);
+    q90[i] = percentile(col, 0.9);
   }
 
   const trendEnd = trend[trend.length - 1];

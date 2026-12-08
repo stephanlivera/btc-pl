@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import hmac
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Literal, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 
 from .asset_correlations import AssetCorrelationModel
@@ -58,6 +60,30 @@ correlation_model = AssetCorrelationModel(assets_path=ASSETS_PATH, btc_path=DATA
 live_prices = LivePriceCache()
 
 
+def _warm_caches_background() -> None:
+    """Pre-warm heavy read-only caches in a daemon thread so first visitors never wait."""
+    if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("DISABLE_STARTUP_WARM"):
+        return
+
+    def _run() -> None:
+        try:
+            if model.results:
+                model.get_current_position()
+                model.get_time_below_quantile()
+                model.get_floor_summary()
+                model.get_statistical_summary()
+                build_calibration(model, include_residuals=False, include_history=False)
+        except Exception as exc:
+            print(f"WARNING: Background model cache warm failed: {exc}")
+        try:
+            if ASSETS_PATH.exists() and DATA_PATH.exists():
+                correlation_model.get_summary(window=90, step=7)
+        except Exception as exc:
+            print(f"WARNING: Background correlation cache warm failed: {exc}")
+
+    threading.Thread(target=_run, name="btc-pl-cache-warm", daemon=True).start()
+
+
 def _load_and_fit_model() -> None:
     """Load data and fit models on startup."""
     print(f"PROJECT_ROOT: {PROJECT_ROOT}")
@@ -68,6 +94,7 @@ def _load_and_fit_model() -> None:
         print(f"Model fitted successfully. Data through {model.data_end_date}")
         print(f"Quantiles: {model.quantiles}")
         # Decay settings are printed inside the model's fit() method
+        _warm_caches_background()
     except Exception as e:
         print(f"WARNING: Failed to load/fit model on startup: {e}")
         print("The app will start, but /curves will fail until a successful /refit")
@@ -81,6 +108,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Bitcoin Power Law Quantile Curves", lifespan=lifespan)
 
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -88,6 +116,36 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+_CACHEABLE_PREFIXES = (
+    "/curves",
+    "/parameters",
+    "/stats",
+    "/current",
+    "/floor",
+    "/correlations",
+    "/historical",
+    "/conditional-returns",
+    "/monte-carlo/calibration",
+)
+
+
+@app.middleware("http")
+async def add_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.method == "GET" and response.status_code == 200:
+        path = request.url.path
+        if path.startswith("/api/"):
+            path = path[4:]
+        if path == "/live":
+            response.headers.setdefault("Cache-Control", "public, max-age=30")
+        elif any(path == p or path.startswith(p + "/") for p in _CACHEABLE_PREFIXES):
+            response.headers.setdefault(
+                "Cache-Control", "public, max-age=300, stale-while-revalidate=3600"
+            )
+        elif path == "/health":
+            response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 def _require_admin_auth(
@@ -125,6 +183,7 @@ def refit_model():
     """
     try:
         model.refit(DATA_PATH)
+        _warm_caches_background()
         return {
             "status": "success",
             "data_end_date": str(model.data_end_date),
@@ -193,7 +252,11 @@ def get_parameters():
     }
 
     if hasattr(model, 'residual_quantiles') and model.residual_quantiles:
-        response["residual_quantiles"] = model.residual_quantiles
+        rq = dict(model.residual_quantiles)
+        for extra_q in (FLOOR_QUANTILE, 0.99):
+            if extra_q not in rq:
+                rq[extra_q] = model._residual_offset(extra_q)
+        response["residual_quantiles"] = rq
 
     # Surface the fitted asymmetric upside decay configuration for transparency + frontend parity
     upside_decay = model.get_upside_decay_params()
@@ -428,7 +491,16 @@ class MonteCarloSimulateRequest(BaseModel):
 
 
 @app.get("/monte-carlo/calibration")
-def get_monte_carlo_calibration():
+def get_monte_carlo_calibration(
+    include_residuals: bool = Query(
+        True,
+        description="Include full daily residual_series array (set false for lighter UI payloads)",
+    ),
+    include_history: bool = Query(
+        True,
+        description="Include trailing daily close history points (set false when frontend already has history)",
+    ),
+):
     """Q50 residual series + OU defaults for the Monte Carlo futures card.
 
     The browser runs interactive path ensembles from these calibrated
@@ -442,7 +514,11 @@ def get_monte_carlo_calibration():
             detail="Model not fitted yet. Call /refit or restart the service after ensuring btc_daily.csv exists.",
         )
     try:
-        return build_calibration(model)
+        return build_calibration(
+            model,
+            include_residuals=include_residuals,
+            include_history=include_history,
+        )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -481,6 +557,10 @@ def get_historical(
     start_days: int = Query(..., description="Start day (days since 2009-01-03)"),
     end_days: int = Query(..., description="End day (inclusive)"),
     step: int = Query(1, description="Downsampling step (1 = every day, 7 = weekly, etc.)"),
+    format: Literal["points", "compact"] = Query(
+        "points",
+        description="Response format: 'points' ([{x,y}]) or 'compact' (parallel days/closes arrays)",
+    ),
 ):
     """
     Return actual historical daily close prices within the requested day range.
@@ -489,6 +569,18 @@ def get_historical(
         raise HTTPException(status_code=503, detail="Data not loaded")
 
     try:
+        if format == "compact":
+            days_list, closes_list = model.get_historical_compact(start_days, end_days, step=step)
+            return {
+                "meta": {
+                    "start_days": start_days,
+                    "end_days": end_days,
+                    "step": step,
+                    "count": len(days_list),
+                },
+                "days": days_list,
+                "closes": closes_list,
+            }
         points = model.get_historical_data(start_days, end_days, step=step)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
