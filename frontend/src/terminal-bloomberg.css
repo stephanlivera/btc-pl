@@ -9,7 +9,7 @@
   --tb-border-muted: #1e2433;
   --tb-text: #e2e8f0;
   --tb-text-muted: #94a3b8;
-  --tb-text-dim: #64748b;
+  --tb-text-dim: #7b8ba3;
   --tb-accent: #f59e0b;
   --tb-accent-bright: #fbbf24;
   --tb-cyan: #22d3ee;
@@ -310,6 +310,7 @@ html.terminal-reduced-motion .terminal-reveal-in-view {
 
 /* Chart wells */
 body.terminal-bloomberg .chart-container {
+  position: relative; /* keeps the loading/error overlay off the card's buttons */
   background: var(--tb-card-inset);
   border: 1px solid var(--tb-border-muted);
   border-radius: 0.375rem;
@@ -554,6 +555,34 @@ body.terminal-bloomberg .chart-loading-overlay {
   margin-top: 0.25rem;
   font-size: 0.75rem;
   line-height: 1.4;
+}
+
+.app-loading-banner.is-error .loading-spinner,
+.chart-loading-overlay.is-error .loading-spinner {
+  display: none;
+}
+
+.app-retry-btn {
+  margin-top: 0.6rem;
+  padding: 0.35rem 0.85rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--tb-accent-bright);
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 0.375rem;
+}
+
+.app-retry-btn:hover {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+.noscript-note {
+  margin-bottom: 1.5rem;
+  padding: 0.875rem 1rem;
+  font-size: 0.875rem;
+  border: 1px solid var(--tb-border);
+  border-radius: 0.375rem;
 }
 
 .chart-loading-overlay {
@@ -877,6 +906,21 @@ body.terminal-bloomberg .terminal-shell {
 
   .terminal-freshness-pill {
     font-size: 0.625rem;
+  }
+
+  /* Leave room for the brand: show "Dec 29", keep the full text for screen readers. */
+  .freshness-long {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .app-retry-btn {
+    min-height: 2.75rem;
+    padding: 0.5rem 1rem;
   }
 
   .mc-range::-webkit-slider-thumb {
@@ -1208,4 +1252,68 @@ body.terminal-bloomberg .terminal-shell {
 .floor-note strong {
   color: var(--tb-text);
   font-weight: 600;
+}
+
+/* ---------------------------------------------------------------------------
+   Print: show cards that were never scrolled into view, dark ink on white
+   --------------------------------------------------------------------------- */
+@media print {
+  :root {
+    --tb-bg: #ffffff;
+    --tb-card: #ffffff;
+    --tb-card-inset: #ffffff;
+    --tb-border: #cbd5e1;
+    --tb-border-muted: #e2e8f0;
+    --tb-text: #0f172a;
+    --tb-text-muted: #334155;
+    --tb-text-dim: #475569;
+    --tb-accent: #b45309;
+    --tb-accent-bright: #b45309;
+    --tb-cyan: #0e7490;
+    --tb-floor: #6d28d9;
+    --tb-positive: #047857;
+    --tb-negative: #b91c1c;
+  }
+
+  .terminal-text-q25 { color: #047857; }
+  .terminal-text-q75,
+  .mc-disclaimer strong { color: #b91c1c; }
+
+  .terminal-reveal-stagger-1,
+  .terminal-reveal-stagger-2,
+  .terminal-reveal-stagger-3,
+  .terminal-reveal-in-view {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+
+  .terminal-header--sticky {
+    position: static;
+  }
+
+  .app-loading-banner,
+  .chart-loading-overlay,
+  .terminal-chart-controls,
+  .mc-controls,
+  #corr-window-controls,
+  #corr-range-controls {
+    display: none !important;
+  }
+
+  #main-chart-container {
+    height: 420px;
+  }
+
+  .chart-container canvas {
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: contain;
+  }
+
+  .chart-container,
+  .terminal-stat-box,
+  .projection-table tr {
+    break-inside: avoid;
+  }
 }

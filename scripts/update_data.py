@@ -13,6 +13,7 @@ Usage:
     python scripts/update_data.py
 
     COINGECKO_API_KEY=your_demo_key python scripts/update_data.py
+    ADMIN_API_KEY=... python scripts/update_data.py   (when the backend has ADMIN_API_KEY set)
     python scripts/update_data.py --btc-days 90
     python scripts/update_data.py --no-backfill
     python scripts/update_data.py --no-refit
@@ -120,6 +121,11 @@ def main() -> int:
         print(f"\nError: {exc}")
         return 1
 
+    # "::warning::" makes GitHub Actions show the problem on the run page.
+    prefix = "::warning::" if os.getenv("GITHUB_ACTIONS") else "Warning: "
+    for message in summary.errors:
+        print(f"{prefix}{message}")
+
     backfill = summary.backfill
     btc = summary.btc
     assets = summary.assets
@@ -132,26 +138,30 @@ def main() -> int:
     elif not args.no_backfill:
         print("\nBitcoin backfill: not needed (history already at or before 2010-07-18)")
 
-    if btc.rows_added:
-        print(f"Bitcoin: appended {btc.rows_added} new row(s) to btc_daily.csv")
+    if btc is None:
+        print("Bitcoin: not updated (see warning above)")
+    elif btc.rows_added:
+        print(f"Bitcoin: added {btc.rows_added} new row(s) to btc_daily.csv")
     else:
         print("Bitcoin: no new rows (already up to date)")
-    if btc.duplicates_removed:
+    if btc and btc.duplicates_removed:
         print(f"Bitcoin: removed {btc.duplicates_removed} duplicate date(s)")
 
-    print(
-        f"Assets: wrote {assets.rows_written} rows to assets_daily.csv "
-        f"({assets.start_date} → {assets.end_date})"
-    )
-
-    btc_changed = btc.rows_added > 0 or backfill.rows_prepended > 0
+    if assets:
+        print(
+            f"Assets: wrote {assets.rows_written} rows to assets_daily.csv "
+            f"({assets.start_date} → {assets.end_date})"
+        )
+    else:
+        print("Assets: not updated, keeping the previous assets_daily.csv (see warning above)")
 
     if not args.no_refit:
-        if btc_changed and summary.refit_date:
+        if summary.refit_date:
             print(f"\nBackend refit complete. Model data through {summary.refit_date}.")
-        elif btc_changed:
-            print("\nWarning: Bitcoin CSV updated but automatic refit failed.")
+        elif summary.refit_attempted:
+            print("\nWarning: automatic refit failed. The next run retries it.")
             print(f"  Try manually: curl -X POST {args.backend_url.rstrip('/')}/refit")
+            print("  (add -H \"X-API-Key: $ADMIN_API_KEY\" if the backend has ADMIN_API_KEY set)")
 
         if summary.correlations_reloaded:
             print("Correlation data reloaded on backend.")
@@ -161,15 +171,20 @@ def main() -> int:
                 f"  Try manually: curl -X POST {args.backend_url.rstrip('/')}/correlations/reload"
             )
 
-        if btc_changed and not args.no_sense_check:
+        if summary.refit_attempted and not args.no_sense_check:
             print("\nRunning model sense checker...")
             code = run_sense_check()
             if code != 0:
                 print("Sense checker reported issues (see output above).")
-        elif args.no_sense_check and btc_changed:
+        elif args.no_sense_check and summary.refit_attempted:
             print("\nSense checker skipped (--no-sense-check).")
     else:
         print("\nAutomatic backend refresh skipped (--no-refit).")
+
+    # Bitcoin is the site's primary data, so its failure is an error. A failed ETF source is only
+    # a warning: the new Bitcoin rows are good and should still be committed and served.
+    if btc is None:
+        return 1
 
     print("\nThe frontend will pick up changes on the next page load.")
     return 0

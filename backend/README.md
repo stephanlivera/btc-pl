@@ -6,7 +6,7 @@ This is the **Option 2 (Full Curve Generation Backend)** implementation (FastAPI
 
 ## Goals
 - Replace the old single-file multiplicative approximation with proper quantile regression.
-- Pre-compute and serve full price curves (arrays of `{x: days, y: price}`) for Q25, Q50, and Q75.
+- Serve the fitted parameters, price history, statistics and price curves (arrays of `{x: days, y: price}`).
 - Use `btc_daily.csv` as the source of truth.
 
 ## Quick Start (Development)
@@ -98,9 +98,9 @@ From the project root:
 python scripts/update_data.py
 ```
 
-This appends the latest daily closes from CoinGecko to `btc_daily.csv`.
+This merges the latest daily closes from CoinGecko into `btc_daily.csv` and asks the running backend to refit.
 
-After updating the CSV, refit the models **without restarting** the server:
+To refit by hand **without restarting** the server:
 
 ```bash
 curl -X POST http://localhost:8000/refit
@@ -108,7 +108,10 @@ curl -X POST http://localhost:8000/refit
 
 ## Environment Variables
 
-- `BTC_DAILY_CSV_PATH` — Override the location of the data file (default: `../btc_daily.csv` relative to backend)
+- `BTC_DAILY_CSV_PATH`, `ASSETS_DAILY_CSV_PATH` — Override the location of the data files (default: the repo root)
+- `ADMIN_API_KEY` — Required key for `POST /refit` and `POST /correlations/reload`, sent as `X-API-Key` or `Authorization: Bearer`. Set the same value for `scripts/update_data.py`. If unset, only direct local calls are accepted: proxied requests get 403, and on Render and Vercel both endpoints are off.
+- `DISABLE_API_DOCS` — Set to `1` to turn off `/docs`, `/redoc` and `/openapi.json` (default: on)
+- `LIVE_PRICE_TTL_SECONDS` — How long a live quote is reused before asking the provider again (default: 300)
 
 Example:
 
@@ -119,8 +122,8 @@ BTC_DAILY_CSV_PATH=/path/to/my/btc_daily.csv uvicorn backend.main:app --reload
 ## Architecture Notes
 
 - All heavy lifting (quantile regression) happens at startup or on explicit refresh.
-- Endpoints return dense curves so the frontend only has to plot the data it receives.
-- This keeps the frontend simple while allowing proper statistical modeling on the backend.
+- A refit builds a new model and swaps it in when it is ready, so requests keep using the old one until then. A failed refit changes nothing.
+- The frontend computes curves from `/parameters`; `/curves` serves the same values for other clients.
 
 ## Current Status
 

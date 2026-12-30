@@ -3,6 +3,7 @@ import {
   daysToDate,
   formatPrice,
   formatReturnPct,
+  formatUtcDate,
   yearLabelForTickDay,
 } from './utils';
 import { state } from './state';
@@ -551,11 +552,7 @@ function renderMonteCarloChart(result: EnsembleResult) {
             title: (items: Array<{ parsed?: { x?: number | null } }>) => {
               const x = items[0]?.parsed?.x;
               if (x == null) return '';
-              return daysToDate(x).toLocaleDateString('en-US', {
-                year: 'numeric',
-                month: 'short',
-                day: 'numeric',
-              });
+              return formatUtcDate(daysToDate(x));
             },
             label: (item: { dataset?: { label?: string }; parsed?: { y?: number | null } }) => {
               const y = item.parsed?.y;
@@ -657,7 +654,7 @@ export async function loadMonteCarloCard() {
     runSimulation();
   } catch (err) {
     console.error('Failed to load Monte Carlo calibration', err);
-    showMcError('Failed to load residual calibration (is the backend running?).');
+    showMcError('The simulation could not be loaded. Please refresh the page to try again.');
     setChartLoading('mc-chart-loading', false);
   }
 }

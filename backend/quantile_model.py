@@ -17,6 +17,8 @@ import statsmodels.api as sm
 from statsmodels.regression.quantile_regression import QuantReg
 from statsmodels.tools.sm_exceptions import IterationLimitWarning
 
+from .bounded_cache import BoundedCache
+
 
 def _fast_ols_1d(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
     """Closed-form 1D OLS returning (intercept, slope, r_squared)."""
@@ -142,9 +144,24 @@ FLOOR_ERAS: List[Tuple[int, int | None]] = [
     (2020, 2021), (2022, 2024), (2025, None),
 ]
 
+# Slack when ranking a residual (log10 units, far below one cent). A residual recomputed for a day
+# already in the sample can differ from the stored one by ~1e-15, which would drop that day.
+RANK_TOLERANCE = 1e-9
+
 
 def is_floor_quantile(q: float) -> bool:
     return abs(float(q) - FLOOR_QUANTILE) < 1e-9
+
+
+def position_label(quantile: float, below_floor: bool) -> str:
+    """Display label for a price's empirical rank (mirrors positionLabel() in frontend/src/utils.ts).
+
+    A price under the Q1 floor is "below Q1", never "at Q1" or "Q0". Everything else is
+    clamped to Q1-Q99 because Q0 and Q100 read as impossible.
+    """
+    if below_floor:
+        return "below Q1"
+    return f"Q{min(99, max(1, int(round(quantile * 100))))}"
 
 
 # Expanding-window diagnostics for the "Strengthening Power Law" chart (OLS on log-log data).
@@ -212,7 +229,7 @@ class QuantilePowerLawModel:
         self._current_position_cache: dict | None = None
         self._time_below_cache: dict[dt.date | None, dict] = {}
         self._floor_summary_cache: dict | None = None
-        self._conditional_returns_cache: dict[tuple, dict] = {}
+        self._conditional_returns_cache = BoundedCache()
         self._calibration_cache: dict[tuple, dict] = {}
         self._days_int: np.ndarray = np.array([], dtype=int)
         self._close_arr: np.ndarray = np.array([], dtype=float)
@@ -344,6 +361,10 @@ class QuantilePowerLawModel:
             return float(raw_residual / self.upside_scale(day))
         return float(raw_residual)
 
+    def _days_at_or_below(self, std_residual: float) -> int:
+        """How many historical closes sit at or below this standardized residual (O(log n))."""
+        return int(np.searchsorted(self._sorted_std_residuals, std_residual + RANK_TOLERANCE, side="right"))
+
     def get_upside_decay_params(self) -> dict:
         """Expose fitted asymmetric upside decay parameters for API and frontend parity."""
         lam = float(self._upside_decay_lambda)
@@ -377,7 +398,7 @@ class QuantilePowerLawModel:
         self._current_position_cache = None
         self._time_below_cache = {}
         self._floor_summary_cache = None
-        self._conditional_returns_cache = {}
+        self._conditional_returns_cache = BoundedCache()
         self._calibration_cache = {}
         self._days_int = df["days"].to_numpy(dtype=int)
         self._close_arr = df["Close"].to_numpy(dtype=float)
@@ -1493,10 +1514,7 @@ class QuantilePowerLawModel:
         deviation_pct = (actual_price / model_q50 - 1.0) * 100.0
 
         # Empirical CDF rank of this standardized residual in the historical distribution (0-1).
-        # Uses searchsorted(..., side="right") which matches (arr <= x).mean() in O(log n).
-        rank_count = int(np.searchsorted(self._sorted_std_residuals, std_residual, side="right"))
-        quantile = rank_count / self._sorted_std_residuals.size
-        quantile_label = f"Q{int(round(quantile * 100))}"
+        quantile = self._days_at_or_below(std_residual) / self._sorted_std_residuals.size
 
         floor_price = model_q50 * 10 ** self._residual_offset(FLOOR_QUANTILE)
 
@@ -1511,7 +1529,7 @@ class QuantilePowerLawModel:
             "residual": round(residual, 6),
             "std_residual": round(std_residual, 6),
             "quantile": round(quantile, 4),
-            "quantile_label": quantile_label,
+            "quantile_label": position_label(quantile, actual_price < floor_price),
         }
         self._current_position_cache = result
         return result
@@ -1542,7 +1560,7 @@ class QuantilePowerLawModel:
 
         residual = float(np.log10(price) - central_log)
         std_residual = self._standardize_scalar_residual(residual, float(days))
-        rank = int(np.searchsorted(self._sorted_std_residuals, std_residual, side="right"))
+        rank = self._days_at_or_below(std_residual)
         quantile = rank / self._sorted_std_residuals.size
         floor_price = model_q50 * 10 ** self._residual_offset(FLOOR_QUANTILE)
 
@@ -1557,7 +1575,7 @@ class QuantilePowerLawModel:
             "residual": round(residual, 6),
             "std_residual": round(std_residual, 6),
             "quantile": round(quantile, 4),
-            "quantile_label": f"Q{int(round(quantile * 100))}",
+            "quantile_label": position_label(quantile, price < floor_price),
             # Same definition as get_time_below_quantile() over the full history: days whose
             # standardized residual (hence rank) is at or below this one.
             "days_at_or_below": rank,
@@ -1654,8 +1672,12 @@ class QuantilePowerLawModel:
             "today": _point(latest),
             "current_run_below": current_run,
             "all_history": {
-                "closes_below": int((ratio < 1.0).sum()),
+                "closes_below": int(below.sum()),
                 "total_days": int(len(ratio)),
+                "closes_below_by_year": [
+                    {"year": int(year), "closes": int(count)}
+                    for year, count in zip(*np.unique(years[below], return_counts=True))
+                ],
             },
             "since": since_stats,
             "closest_approaches": closest_approaches,
@@ -1840,8 +1862,8 @@ class QuantilePowerLawModel:
     def get_time_below_quantile(self, since_date: dt.date | None = None) -> dict:
         """Share of days since `since_date` when price was at or below today's quantile rank.
 
-        Uses O(n log n) searchsorted on standardized residuals (avoiding O(n²) broadcast)
-        and also reports a post-2013 modern-era breakdown alongside full history.
+        Counts days whose standardized residual is at or below today's, and also reports a
+        post-2013 modern-era breakdown alongside full history.
         """
         if self.df is None or self.df.empty:
             raise RuntimeError("Data not loaded")
@@ -1862,10 +1884,11 @@ class QuantilePowerLawModel:
         if lo >= n:
             raise ValueError(f"No data on or after {since}")
 
-        std_res = self._std_residuals[lo:]
-        ranks = np.searchsorted(self._sorted_std_residuals, std_res, side="right") / self._sorted_std_residuals.size
+        # Compare residuals, not ranks: current_quantile is rounded to 4 d.p., which could drop
+        # today itself from the count.
+        at_or_below = self._std_residuals[lo:] <= self._std_residuals[-1] + RANK_TOLERANCE
 
-        days_at_or_below = int((ranks <= current_quantile).sum())
+        days_at_or_below = int(at_or_below.sum())
         total_days = int(n - lo)
         time_below_pct = (days_at_or_below / total_days) * 100.0
 
@@ -1874,7 +1897,7 @@ class QuantilePowerLawModel:
         modern_era = None
         if np.any(modern_mask):
             m_total = int(modern_mask.sum())
-            m_below = int((ranks[modern_mask] <= current_quantile).sum())
+            m_below = int(at_or_below[modern_mask].sum())
             modern_era = {
                 "since_date": str(FLOOR_SINCE_DATE),
                 "days_at_or_below": m_below,

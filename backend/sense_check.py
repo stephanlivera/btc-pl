@@ -344,7 +344,7 @@ def check_current_position_sane(model: QuantilePowerLawModel) -> list[str]:
     label = pos.get("quantile_label", "")
     if q is None or not (0.0 <= q <= 1.0):
         errors.append(f"Current quantile out of range: {q}")
-    if not str(label).startswith("Q"):
+    if not str(label).startswith(("Q", "below Q")):
         errors.append(f"Bad quantile_label: {label}")
     if tb.get("quantile_label") != label or tb.get("current_quantile") != q:
         errors.append(

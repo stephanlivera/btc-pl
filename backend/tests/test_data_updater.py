@@ -14,6 +14,8 @@ SCRIPTS_DIR = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import data_updater  # noqa: E402
+import requests  # noqa: E402
+import update_data  # noqa: E402
 
 
 def test_module_imports_expected_symbols():
@@ -360,3 +362,140 @@ def test_run_update_skips_backfill_when_disabled(
         mock_backfill.assert_not_called()
 
     assert summary.backfill.rows_prepended == 0
+
+# --- Resilience: retries, ordering, atomic writes, isolated sources -----------------
+
+
+def _http_error(status: int) -> requests.HTTPError:
+    response = requests.Response()
+    response.status_code = status
+    return requests.HTTPError(f"HTTP {status}", response=response)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    delays = []
+    monkeypatch.setattr(data_updater.time, "sleep", delays.append)
+    return delays
+
+
+def test_get_with_retry_recovers_from_transient_errors(no_sleep):
+    ok = MagicMock()
+    http = MagicMock()
+    http.get.side_effect = [requests.ConnectionError("down"), _http_error(429), ok]
+    assert data_updater._get_with_retry(http, "https://example.test") is ok
+    assert no_sleep == list(data_updater.RETRY_DELAYS_SECONDS)
+
+
+def test_get_with_retry_gives_up_and_skips_permanent_errors(no_sleep):
+    http = MagicMock()
+    http.get.side_effect = requests.ConnectionError("down")
+    with pytest.raises(requests.ConnectionError):
+        data_updater._get_with_retry(http, "https://example.test")
+    assert http.get.call_count == 3
+
+    http = MagicMock()
+    http.get.side_effect = _http_error(404)
+    with pytest.raises(requests.HTTPError):
+        data_updater._get_with_retry(http, "https://example.test")
+    assert http.get.call_count == 1
+
+
+def test_append_fills_interior_gap_in_order_without_touching_other_rows(tmp_path: Path):
+    btc_csv = tmp_path / "btc_daily.csv"
+    btc_csv.write_bytes(b"Date,Close\r\n2024-01-01,100\r\n2024-01-03,103.50\r\n")
+    btc_csv.chmod(0o640)
+
+    assert data_updater.append_btc_rows(btc_csv, [("2024-01-02", 102.0), ("2024-01-04", 104.25)]) == 2
+
+    assert btc_csv.read_bytes() == (
+        b"Date,Close\r\n2024-01-01,100\r\n2024-01-02,102.0\r\n2024-01-03,103.50\r\n2024-01-04,104.25\r\n"
+    )
+    assert btc_csv.stat().st_mode & 0o777 == 0o640
+    assert [p.name for p in tmp_path.iterdir()] == ["btc_daily.csv"]  # no temp file left behind
+
+
+def test_failed_write_keeps_the_original_file(tmp_path: Path, monkeypatch):
+    btc_csv = tmp_path / "btc_daily.csv"
+    btc_csv.write_text("Date,Close\n2024-01-01,100.0\n")
+    monkeypatch.setattr(data_updater.os, "replace", MagicMock(side_effect=OSError(28, "No space left")))
+    with pytest.raises(OSError):
+        data_updater.append_btc_rows(btc_csv, [("2024-01-02", 102.0)])
+    assert btc_csv.read_text() == "Date,Close\n2024-01-01,100.0\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["btc_daily.csv"]
+
+
+def test_write_falls_back_when_the_directory_is_read_only(tmp_path: Path, monkeypatch):
+    btc_csv = tmp_path / "btc_daily.csv"
+    btc_csv.write_text("Date,Close\n2024-01-01,100.0\n")
+    monkeypatch.setattr(data_updater.tempfile, "mkstemp", MagicMock(side_effect=OSError(30, "Read-only")))
+    assert data_updater.append_btc_rows(btc_csv, [("2024-01-02", 102.0)]) == 1
+    assert data_updater.read_btc_dates(btc_csv) == ["2024-01-01", "2024-01-02"]
+
+
+def _run(tmp_path: Path, **kwargs):
+    btc_csv = tmp_path / "btc_daily.csv"
+    if not btc_csv.exists():
+        btc_csv.write_text("Date,Close\n2024-01-01,100.0\n2024-01-02,101.0\n")
+    return data_updater.run_update(
+        btc_csv_path=btc_csv, assets_csv_path=tmp_path / "assets_daily.csv", backfill_btc=False, **kwargs
+    )
+
+
+@patch.object(data_updater, "trigger_correlations_reload", return_value=True)
+@patch.object(data_updater, "trigger_refit", return_value="2024-01-02")
+@patch.object(data_updater, "update_assets_csv", side_effect=RuntimeError("Yahoo down"))
+@patch.object(data_updater, "update_btc_csv")
+def test_asset_failure_does_not_block_the_bitcoin_refit(mock_btc, _assets, mock_refit, _corr, tmp_path: Path):
+    mock_btc.return_value = data_updater.BtcUpdateResult(rows_added=1, duplicates_removed=0)
+    summary = _run(tmp_path)
+    mock_refit.assert_called_once()
+    assert summary.refit_date == "2024-01-02"
+    assert summary.assets is None
+    assert summary.errors == ["Asset update failed: Yahoo down"]
+
+
+@pytest.mark.parametrize("served, refits", [("2024-01-01", 1), ("2024-01-02", 0), (None, 1)])
+@patch.object(data_updater, "trigger_correlations_reload", return_value=True)
+@patch.object(data_updater, "trigger_refit", return_value="2024-01-02")
+@patch.object(data_updater, "update_assets_csv")
+@patch.object(data_updater, "update_btc_csv")
+def test_missed_refit_is_retried_on_the_next_run(
+    mock_btc, _assets, mock_refit, _corr, served, refits, tmp_path: Path
+):
+    """No new rows, but the backend still serves an older close than the CSV holds."""
+    mock_btc.return_value = data_updater.BtcUpdateResult(rows_added=0, duplicates_removed=0)
+    session = MagicMock()
+    session.get.return_value.json.return_value = {"data_end_date": served}
+    summary = _run(tmp_path, session=session)
+    assert mock_refit.call_count == refits
+    assert summary.refit_attempted is bool(refits)
+
+
+def test_admin_key_is_sent_only_when_configured(monkeypatch):
+    session = MagicMock()
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    data_updater.trigger_refit("http://127.0.0.1:8000", session=session)
+    assert session.post.call_args.kwargs["headers"] == {}
+
+    monkeypatch.setenv("ADMIN_API_KEY", "secret")
+    data_updater.trigger_refit("http://127.0.0.1:8000", session=session)
+    assert session.post.call_args.kwargs["headers"] == {"X-API-Key": "secret"}
+    data_updater.trigger_correlations_reload("http://127.0.0.1:8000", session=session)
+    assert session.post.call_args.kwargs["headers"] == {"X-API-Key": "secret"}
+
+
+@pytest.mark.parametrize("btc_ok, assets_ok, exit_code", [(True, False, 0), (False, True, 1), (True, True, 0)])
+def test_cli_exit_code_depends_on_the_bitcoin_source(btc_ok, assets_ok, exit_code, monkeypatch, capsys):
+    summary = data_updater.DataUpdateSummary(
+        backfill=data_updater.BtcBackfillResult(0),
+        btc=data_updater.BtcUpdateResult(1, 0) if btc_ok else None,
+        assets=data_updater.AssetsUpdateResult(1, "2024-01-01", "2024-01-02") if assets_ok else None,
+        refit_date=None,
+        correlations_reloaded=False,
+        errors=[] if btc_ok and assets_ok else ["a source failed"],
+    )
+    monkeypatch.setattr(update_data, "run_update", lambda **_kwargs: summary)
+    monkeypatch.setattr(sys, "argv", ["update_data.py", "--no-refit", "--no-sense-check"])
+    assert update_data.main() == exit_code
+    assert ("a source failed" in capsys.readouterr().out) is not (btc_ok and assets_ok)

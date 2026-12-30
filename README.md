@@ -7,7 +7,7 @@ Interactive visualization of Bitcoin's long-term power law trend using Giovanni 
 - **Core model**: Quantile regression (`QuantReg`, Q50 central trend) fit on log-log daily Bitcoin closes (`log10(price) ~ log10(days_since_2009-01-03)`).
 - **Data source**: `btc_daily.csv` (daily closes back to `2010-07-18`, kept fresh via script).
 - **Bands**: Asymmetric residual bands around the central (Q50) fit for stability. Downside bands (Q1 floor, Q10, Q25) stay parallel to Q50; upside bands (Q75, Q90, Q99) follow a smooth asymptotic exponential decay `S_+(t) = S_min + (1 - S_min) * exp(-λ * (t - t0)/365.25)` fitted on uncensored rolling 4-year cycle-window Q90 residuals across both history and projections (no kink at today).
-- **Features**: Verdict block with position rail, time-range buttons (1y / 3y / 5y / All), toggleable Q25–Q75 and Q10–Q90 bands with shaded corridors, **Q1 floor line** (undecayed 1st-percentile floor, with its own history card), line-end labels with projected values, main chart fullscreen + PNG download/copy, today marker with projection shading and price callout, hover crosshair, quantile rank in tooltips, dynamic log-scale Y-axis with readable price ticks, 10-year year-end projections table, **Time Spent Below Quantile** card (today's rank + share of history at or below that level), **Bitcoin Stats at a Glance** (price, power-law quantile, ATH, YTD/30d/90d returns, moving averages, Mayer, RSI, 30d vol, halving cycle), Bitcoin CAGR table, rolling asset-class correlations, **The Strengthening Power Law** card (expanding-window OLS β + R² over time), year + month tooltips.
+- **Features**: Verdict block with position rail, time-range buttons (1y / 3y / 5y / All), toggleable Q25–Q75 and Q10–Q90 bands with shaded corridors, **Q1 floor line** (undecayed 1st-percentile floor, with its own history card), line-end labels with projected values, main chart fullscreen + PNG download/copy, today marker with projection shading and price callout, hover crosshair, quantile rank in tooltips, dynamic log-scale Y-axis with readable price ticks, 10-year year-end projections table, days at or below today's level (all-time and since 2013), **At a glance** figures (ATH, YTD and 90-day returns, 200-day MA, RSI, halving cycle), Bitcoin CAGR table, rolling asset-class correlations, **Fit over time** card (expanding-window OLS β + R²), falsifiability checks, Monte Carlo futures.
 
 The old single-file `index.html` (root) is the legacy prototype. The current production experience lives in `frontend/` + `backend/`.
 
@@ -44,8 +44,8 @@ This produces stable, non-crossing bands with no kink at today: downside support
 
 ### How the year-end projections table is populated
 - `getNextTenYearEnds(latestDays)` (frontend) calculates the exact day counts for the next 10 calendar Dec-31 dates (starting from the current data year, or the next year if it is late December).
-- The table calls the backend `/curves?start_days=...&end_days=...&step=1&quantiles=...&parallel=true`.
-- For each target year-end day it picks the closest point on the returned curve for that quantile (step=1 makes the match exact or off-by at most one day).
+- The table computes each price in the browser for the exact year-end day, from the coefficients and residual offsets in `/parameters` (`computeParallelPriceAtDay()` in `frontend/src/utils.ts`, the same formula as above).
+- Only if a requested quantile is missing from `/parameters` does it fall back to `/curves?...&step=1&parallel=true` and pick the closest point.
 - Which columns appear (Q10/Q25/Q50/Q75/Q90) is determined dynamically by the band toggles on the main chart, so the table always matches what you are looking at.
 
 You can inspect the live fitted coefficients and decay settings at the `/parameters` endpoint (or via the health + curves responses). The sense checker (`backend/sense_check.py`) and the test suite enforce that Q50 stays between the bands and that decay is applied only to future non-central points.
@@ -57,10 +57,10 @@ The **Q1 floor** is a power-law floor line: the Q50 trend shifted down by the 1s
 - It is requested like any other curve (`/curves?...&quantiles=0.01&parallel=true`) and drawn on the main chart with a hatched zone beneath it (toggle: **Show Q1 floor**, on by default). It also appears as the first column of the year-end table.
 - `GET /current` returns `floor_q1` and `floor_gap_pct` for today; `GET /floor` returns the floor card's statistics: closes below the floor (all history and since 2013), the deepest close under it, the closest approach in each era, and the price ÷ floor series.
 
-**Caveat:** the floor is fitted in-sample, so about 1% of all closes sit below it by construction (most of them in Aug–Oct 2010). It describes where lows have been; it is not a guarantee.
+**Caveat:** the floor is fitted in-sample, so about 1% of all closes sit below it by construction (`GET /floor` lists them by year in `all_history.closes_below_by_year`). It describes where lows have been; it is not a guarantee.
 
 ### Verdict block
-The top of the page answers "where is Bitcoin today?" before any chart: a one-sentence verdict (quantile rank and share of days cheaper/richer), four figures (price, Q50 trend, Q1 floor, time this cheap) and a **position rail** that places today's close on a log-price scale from the floor to Q99. All values come from `GET /current` and `GET /curves` (rail levels); rendering lives in `frontend/src/verdict.ts`.
+The top of the page answers "where is Bitcoin today?" before any chart: a one-sentence verdict (quantile rank and share of days cheaper/richer), four figures (price, Q50 trend, Q1 floor, time this cheap) and a **position rail** that places today's close on a log-price scale from the floor to Q99. When the close is under the floor, the headline says how far below instead of naming a quantile. Values come from `GET /current`, and the rail levels are computed from `GET /parameters`; rendering lives in `frontend/src/verdict.ts`.
 
 ### Conditional Forward Returns by Quantile Regime
 > **Note:** this card was removed from the dashboard in the 2026-11 design pass, along with the scenario explorer, the Mayer Multiple history chart and the gold market-cap card. The `GET /conditional-returns` endpoint described here is still served by the backend.
@@ -88,19 +88,16 @@ Example: if Bitcoin is currently at the 42nd percentile (Q42), and 38% of days w
 Position + time-below stats are returned by `GET /current` and rendered in the frontend with large readouts plus a plain-English explanation.
 
 ### Bitcoin Stats at a Glance
-The **Bitcoin Stats at a Glance** card is a single-screen snapshot combining power-law context with common BTC market metrics. Rows (in order):
+The **At a glance** card is a short snapshot of common BTC market metrics, all from daily closes:
 
-| Row | Source | Notes |
-|-----|--------|-------|
-| Current price | `/historical` | Latest daily close |
-| Power-law quantile | `/current` | Empirical rank vs Q50 + % deviation + model Q50 price |
-| All-time high | `/historical` (~2011+) | ATH price, % below ATH, ATH date |
-| YTD / 30d / 90d return | `/historical` | Simple returns (`P_now/P_then - 1`) |
-| 200 DMA / 200 WMA | `/historical` | 200-day SMA; 200-week ≈ 1400-day SMA |
-| Mayer Multiple | `/historical` | Price ÷ 200 DMA |
-| RSI (14) | `/historical` | Simple 14-period RSI on closes |
-| 30d realized vol | `/historical` | Annualized stdev of daily log returns (30d window) |
-| Halving cycle | Calendar | Days since last halving; countdown to estimated next |
+| Figure | Notes |
+|--------|-------|
+| All-time high | Highest daily close, % below it, date |
+| YTD | Simple return since the start of the year |
+| 90-day | Simple return |
+| 200-day MA | 200-day SMA and the price's distance from it |
+| RSI (14) | Simple 14-period RSI on closes |
+| Halving cycle | Days since the last halving; countdown to the estimated next |
 
 Price-only metrics are computed client-side in `computeBitcoinGlancePriceStats()` (`frontend/src/utils.ts`) with Vitest coverage. The card fetches full history from ~2011 so ATH is accurate.
 
@@ -139,9 +136,9 @@ For the original spirit and derivations, see Santostasi's writings and the many 
 
 ## Architecture
 
-- **Backend** (`backend/`): FastAPI + statsmodels.QuantReg. Serves dense pre-computed curves. No math is done in the browser.
-- **Frontend** (`frontend/`): Vite + TypeScript + Chart.js. Clean, responsive UI that just consumes the curves.
-- **Data**: Single source of truth is `btc_daily.csv`. Update script appends new daily closes from CoinGecko.
+- **Backend** (`backend/`): FastAPI + statsmodels.QuantReg. Fits the model and serves its parameters, the price history and the statistics.
+- **Frontend** (`frontend/`): Vite + TypeScript + Chart.js. Draws the page, and computes the curves, year-end prices, glance figures and Monte Carlo paths in the browser from the fitted parameters.
+- **Data**: Single source of truth is `btc_daily.csv`. The update script merges in new daily closes from CoinGecko.
 
 ## Quick Start (Local Development)
 
@@ -196,7 +193,7 @@ The Vite dev server automatically proxies `/api/*` → `http://localhost:8000/*`
   python scripts/update_data.py
   ```
 
-  Then refresh the frontend. If `btc_daily.csv` was already current but the backend is stale, trigger a manual refit:
+  Then refresh the frontend. To reload the CSV by hand, for example after editing it, trigger a refit:
 
   ```bash
   curl -X POST http://localhost:8000/refit
@@ -209,12 +206,14 @@ python scripts/update_data.py
 ```
 
 The updater:
-1. Fetches recent Bitcoin daily closes from CoinGecko (default: last 180 days) and appends only new dates to `btc_daily.csv`
+1. Fetches recent Bitcoin daily closes from CoinGecko (default: last 180 days) and merges only new dates into `btc_daily.csv`, in date order
 2. Fetches ETF proxies for stocks/gold/bonds/property from Yahoo Finance and rebuilds `assets_daily.csv` aligned to BTC dates
-3. Triggers backend `/refit` when new Bitcoin rows were appended, and always attempts `/correlations/reload` (unless disabled)
+3. Triggers backend `/refit` when new Bitcoin rows were added or the running backend serves an older close than the CSV, and always attempts `/correlations/reload` (unless disabled)
 4. Runs the model **sense checker** after a successful refit (unless disabled)
 
-If the CSV is already up to date, automatic `/refit` is skipped — run `curl -X POST http://localhost:8000/refit` manually so the live backend reloads the latest file.
+Network errors, rate limits and server errors are retried. Bitcoin and the ETFs are updated independently: an ETF failure is reported as a warning, and only a Bitcoin failure makes the script exit with code 1.
+
+If the backend requires an admin key, set the same `ADMIN_API_KEY` for this script; it sends it as `X-API-Key`.
 
 Optional flags:
 - Use a free CoinGecko API key for more reliability:
@@ -233,7 +232,7 @@ Optional flags:
   ```bash
   python scripts/update_data.py --no-sense-check
   ```
-- Point to a non-default backend:
+- Point to a non-default backend (a remote one also needs `ADMIN_API_KEY`):
   ```bash
   BACKEND_URL=http://your-server:8000 python scripts/update_data.py
   ```
@@ -251,32 +250,24 @@ Running model sense checker for safety...
 The frontend will automatically pick up the new latest date on the next page load.
 ```
 
-## Production / Static Deployment
+## Production Deployment
 
-The project root now contains a ready-to-serve static site:
+Production is the `frontend/` build plus the `backend/` API, with `/api/*` forwarded to the backend without the `/api` prefix:
 
-- `index.html`
-- `assets/` (bundled application code)
-- `favicon.svg` (Bitcoin symbol icon)
+- **Server with Caddy**: Caddy serves `frontend/dist` and proxies `/api/*` to uvicorn on localhost. The server runs `scripts/update_data.py` daily with `BACKEND_URL` pointing at localhost, so it keeps its own copies of the two CSV files.
+- **Vercel + Render**: Vercel builds `frontend/` and rewrites `/api/*` (`frontend/vercel.json`); Render runs the backend (`render.yaml`).
 
-**For simple static hosting** (Netlify, Vercel, GitHub Pages, Cloudflare Pages, etc.):
-- Deploy the entire project root (or just `index.html` + `assets/` + any other static files you want).
-- Point the API calls at your deployed backend (the frontend uses relative `/api/...` paths, so the easiest setup is to serve the frontend and backend from the **same origin**, or configure a reverse proxy / CDN to forward `/api` requests to the backend).
+Build the frontend with:
 
-**During active development**:
-- Always use `cd frontend && npm run dev` (it has the Vite proxy to the backend).
-- Do **not** rely on the root `index.html` + `assets/` for development — those are the production build output.
-
-To rebuild the static files after frontend changes:
 ```bash
 cd frontend
-npm run build
-cp dist/index.html ..
-cp dist/assets/* ../assets/
-cp dist/favicon.svg ..
+npm ci
+npm run build     # writes frontend/dist
 ```
 
-The legacy single-file version is archived in `archive/old-single-file/`.
+**Admin endpoints** (`POST /refit`, `POST /correlations/reload`): without `ADMIN_API_KEY`, they only accept direct local calls; requests that came through a proxy get 403. With `ADMIN_API_KEY` set, every caller must send it, so set it for the backend and the updater together. This relies on the proxy adding `X-Forwarded-*` headers, as Caddy does by default. See [backend/README.md](backend/README.md) for all settings.
+
+The root `index.html`, `assets/` and `favicon.svg` are an older static build kept for reference. They are not the production site. The legacy single-file version is archived in `archive/old-single-file/`.
 
 ## Key API Endpoints (Backend)
 
@@ -306,10 +297,8 @@ python scripts/update_data.py
 
 It will automatically:
 1. Append new Bitcoin price data and refresh asset-class ETF data
-2. Trigger a backend model refit (when new Bitcoin rows were added) and correlation reload
+2. Trigger a backend model refit (when the backend is behind the CSV) and correlation reload
 3. Run the **sense checker** (after a successful refit)
-
-If Bitcoin data was already current, run `curl -X POST http://localhost:8000/refit` manually to refresh the live backend.
 
 This is the safest and simplest way to keep everything healthy.
 
@@ -408,8 +397,7 @@ simplepowerlaw/
 ├── run-tests.sh                  # Root convenience script for all tests
 ├── archive/
 │   └── old-single-file/          # Legacy single-file version (for reference)
-├── index.html                    # Production static UI (built output)
-├── assets/                       # Bundled JS for static hosting
+├── index.html, assets/           # Older static build (not production)
 └── README.md
 ```
 
@@ -444,8 +432,8 @@ Empirical power law parameters and philosophy are based on the work of Giovanni 
 
 ---
 
-A `.gitignore` has been added that ignores Python caches, node_modules, and frontend build artifacts while intentionally keeping the root `index.html` + `assets/` committed (so the repo can be served statically with minimal fuss).
+A `.gitignore` has been added that ignores Python caches, node_modules, and frontend build artifacts (including `frontend/dist`).
 
-**Need help?** See the "Quick Start" section above. For ongoing development use the Vite dev server (`cd frontend && npm run dev`) + the backend. The root static files are the production build output.
+**Need help?** See the "Quick Start" section above. For ongoing development use the Vite dev server (`cd frontend && npm run dev`) + the backend.
 
 **Rollback instructions**: See [ROLLBACK.md](ROLLBACK.md) for how to quickly revert to a previous version using git tags.

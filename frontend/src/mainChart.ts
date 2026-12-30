@@ -6,8 +6,11 @@ import {
   findNearestPoint,
   getCurveValue,
   computeChartYAxisLimits,
+  computeParallelPriceAtDay,
   computePointQuantileRank,
+  positionLabel,
   quantileLabel,
+  formatUtcDate,
   formatTimeTickLabel,
   getLogLadderTicks,
   FLOOR_QUANTILE,
@@ -20,7 +23,7 @@ import {
   ensureQuantileRankContext,
   getRequestedQuantiles,
 } from './api';
-import { showAppLoading, setChartLoading, updateRangeButtons } from './ui';
+import { setChartError, setChartLoading, updateRangeButtons } from './ui';
 import { terminal as T, terminalChartBackgroundPlugin } from './theme';
 import { chartAnimationDuration, chartUpdateOptions } from './motion';
 
@@ -61,8 +64,8 @@ export function getVisibleRanges(range: 'all' | '5y' | '3y' | '1y') {
 // --- Chart Rendering ---
 
 function formatTooltipDate(date: Date, narrow: boolean): string {
-  return date.toLocaleDateString(
-    'en-US',
+  return formatUtcDate(
+    date,
     narrow
       ? { month: 'short', day: 'numeric', year: 'numeric' }
       : { year: 'numeric', month: 'long', day: 'numeric' },
@@ -78,7 +81,13 @@ function floorCurve(curves: Record<string, any>): Array<{ x: number; y: number }
   return curves[String(FLOOR_QUANTILE)] ?? curves[FLOOR_QUANTILE];
 }
 
-function buildTooltipPriceLine(hist: { x: number; y: number }): string {
+/** Q1 floor on an exact day; the drawn curve only has a point every 7 days. */
+function floorPriceAt(day: number): number | null {
+  const exact = state.curveParams ? computeParallelPriceAtDay(state.curveParams, day, FLOOR_QUANTILE) : null;
+  return exact ?? getCurveValue(floorCurve(state.lastCurves), day, 30);
+}
+
+export function buildTooltipPriceLine(hist: { x: number; y: number }): string {
   let line = formatPrice(hist.y);
   if (state.q50Model && state.fullLogResiduals.length > 0) {
     const rank = computePointQuantileRank(
@@ -87,7 +96,8 @@ function buildTooltipPriceLine(hist: { x: number; y: number }): string {
       hist.x,
       hist.y,
     );
-    if (rank) line += ` · ${rank.label}`;
+    const floor = floorPriceAt(hist.x);
+    if (rank) line += ` · ${positionLabel(rank.quantile, floor != null && hist.y < floor)}`;
   }
   return line;
 }
@@ -502,10 +512,7 @@ const mainChartDecorationsPlugin = {
     ) {
       const yPx = yScale.getPixelForValue(todayPoint.y);
       if (yPx >= chartArea.top + 20 && yPx <= chartArea.bottom - 20) {
-        const dateStr = daysToDate(todayPoint.x).toLocaleDateString('en-US', {
-          month: 'short',
-          day: 'numeric',
-        });
+        const dateStr = formatUtcDate(daysToDate(todayPoint.x), { month: 'short', day: 'numeric' });
         drawTodayPriceCallout(ctx, todayPx, yPx, formatPrice(todayPoint.y), dateStr, chartArea);
       }
     }
@@ -696,7 +703,7 @@ export function renderChart(curvesData: any, historicalData: any, startDays: num
                 }
                 lines.push(...buildTooltipModelLines(x, state.lastCurves, isNarrowViewport));
                 if (hist && state.showFloor) {
-                  const floor = getCurveValue(floorCurve(state.lastCurves), hist.x, 30);
+                  const floor = floorPriceAt(hist.x);
                   if (floor != null && floor > 0) {
                     const gap = (hist.y / floor - 1) * 100;
                     lines.push(`Close ${Math.abs(gap).toFixed(1)}% ${gap >= 0 ? 'above' : 'below'} floor`);
@@ -719,7 +726,8 @@ export function renderChart(curvesData: any, historicalData: any, startDays: num
 
 // --- Main Load Function ---
 
-export async function loadAndRender(range: 'all' | '5y' | '3y' | '1y') {
+/** Load and draw the main chart. Returns false (with an error state in the chart) on failure. */
+export async function loadAndRender(range: 'all' | '5y' | '3y' | '1y'): Promise<boolean> {
   state.currentRange = range;
   updateRangeButtons();
 
@@ -740,9 +748,10 @@ export async function loadAndRender(range: 'all' | '5y' | '3y' | '1y') {
 
     renderChart(curvesData, { points }, ranges.curveStart, ranges.curveEnd);
     setChartLoading('main-chart-loading', false);
+    return true;
   } catch (err) {
     console.error(err);
-    showAppLoading('Could not load chart data. The server may still be waking up — try refreshing in a moment.');
-    setChartLoading('main-chart-loading', true, 'Failed to load — try refreshing');
+    setChartError('main-chart-loading', 'The chart could not be loaded.');
+    return false;
   }
 }

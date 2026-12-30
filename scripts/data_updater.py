@@ -12,10 +12,15 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import errno
+import io
 import os
+import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+import tempfile
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -38,6 +43,9 @@ DEFAULT_BTC_DAYS = 180
 # ~15 years of ETF history so assets align with BTC back to 2012 (and beyond).
 DEFAULT_ASSET_DAYS = 5500
 EARLIEST_BTC_BACKFILL_DATE = dt.date(2010, 7, 18)
+
+# Waits before the 2nd and 3rd attempt. CoinGecko's public rate limit resets within a minute.
+RETRY_DELAYS_SECONDS = (5, 30)
 
 ASSET_SYMBOLS: Dict[str, str] = {
     asset_id: meta["symbol"] for asset_id, meta in ASSET_DEFINITIONS.items()
@@ -65,10 +73,73 @@ class AssetsUpdateResult:
 @dataclass
 class DataUpdateSummary:
     backfill: BtcBackfillResult
-    btc: BtcUpdateResult
-    assets: AssetsUpdateResult
+    btc: Optional[BtcUpdateResult]  # None when the Bitcoin source failed
+    assets: Optional[AssetsUpdateResult]  # None when the ETF source failed
     refit_date: Optional[str]
     correlations_reloaded: bool
+    refit_attempted: bool = False
+    errors: List[str] = field(default_factory=list)
+
+
+def _get_with_retry(http, url: str, **kwargs) -> requests.Response:
+    """GET with retries on network errors, HTTP 429 and 5xx. Other HTTP errors fail at once."""
+    for delay in (*RETRY_DELAYS_SECONDS, None):
+        try:
+            resp = http.get(url, **kwargs)
+            resp.raise_for_status()
+            return resp
+        except requests.RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            if delay is None or (status is not None and status != 429 and status < 500):
+                raise
+            print(f"  Request to {url} failed ({exc.__class__.__name__}, HTTP {status}); retrying in {delay}s")
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _write_csv_atomic(csv_path: Path, rows: Sequence[Sequence[object]]) -> None:
+    """Replace a CSV in one step, so a crash or a concurrent reader never sees half a file."""
+    buffer = io.StringIO(newline="")
+    csv.writer(buffer).writerows(rows)
+    text = buffer.getvalue()
+
+    target = csv_path.resolve()  # keep a symlink pointing at the data file intact
+    tmp_name: Optional[str] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        with os.fdopen(fd, "w", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if target.exists():
+            shutil.copymode(target, tmp_name)
+            owner = target.stat()
+            if (owner.st_uid, owner.st_gid) != (os.geteuid(), os.getegid()):
+                try:
+                    os.chown(tmp_name, owner.st_uid, owner.st_gid)
+                except PermissionError:
+                    pass  # only root can hand a file back to its previous owner
+        else:
+            os.chmod(tmp_name, 0o644)  # mkstemp creates 0600, which the backend user may not read
+        os.replace(tmp_name, target)
+    except OSError as exc:
+        # A sandboxed service may be allowed to write the file but not its directory.
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY):
+            raise
+        with target.open("w", newline="") as f:
+            f.write(text)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _read_csv_rows(csv_path: Path) -> Tuple[Optional[List[str]], List[List[str]]]:
+    """Header and data rows as raw strings, so rewriting never reformats existing values."""
+    if not csv_path.exists():
+        return None, []
+    with csv_path.open(newline="") as f:
+        reader = csv.reader(f)
+        return next(reader, None), [row for row in reader if row]
 
 
 def fetch_habrador_btc_daily_closes(
@@ -76,9 +147,7 @@ def fetch_habrador_btc_daily_closes(
 ) -> List[Tuple[str, float]]:
     """Fetch pre-2012 Bitcoin daily closes from the Habrador open dataset."""
     headers = {"User-Agent": "Mozilla/5.0 (compatible; simplepowerlaw/1.0)"}
-    http = session or requests
-    resp = http.get(HABRADOR_BTC_URL, headers=headers, timeout=60)
-    resp.raise_for_status()
+    resp = _get_with_retry(session or requests, HABRADOR_BTC_URL, headers=headers, timeout=60)
 
     closes: List[Tuple[str, float]] = []
     for row in csv.reader(resp.text.splitlines()):
@@ -124,10 +193,7 @@ def backfill_btc_csv(
         return 0
 
     merged = candidate_rows + existing_rows
-    with btc_csv_path.open("w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["Date", "Close"])
-        writer.writerows(merged)
+    _write_csv_atomic(btc_csv_path, [["Date", "Close"], *merged])
     return len(candidate_rows)
 
 
@@ -179,9 +245,7 @@ def fetch_btc_daily_closes(
     if api_key:
         headers["x-cg-demo-api-key"] = api_key
 
-    http = session or requests
-    resp = http.get(COINGECKO_URL, params=params, headers=headers, timeout=30)
-    resp.raise_for_status()
+    resp = _get_with_retry(session or requests, COINGECKO_URL, params=params, headers=headers, timeout=30)
     data = resp.json()
 
     cutoff = today_utc if today_utc is not None else dt.datetime.now(dt.timezone.utc).date()
@@ -212,14 +276,13 @@ def fetch_yahoo_daily_closes(
     }
     headers = {"User-Agent": "Mozilla/5.0 (compatible; simplepowerlaw/1.0)"}
 
-    http = session or requests
-    resp = http.get(
+    resp = _get_with_retry(
+        session or requests,
         YAHOO_CHART_URL.format(symbol=symbol),
         params=params,
         headers=headers,
         timeout=30,
     )
-    resp.raise_for_status()
     payload = resp.json()
     result = payload.get("chart", {}).get("result")
     if not result:
@@ -257,45 +320,31 @@ def append_btc_rows(
     new_rows: Sequence[Tuple[str, float]],
     existing_dates: Optional[Set[str]] = None,
 ) -> int:
-    """Append only new BTC dates. Returns number of rows added."""
+    """Add only new BTC dates, keeping the file in date order. Returns number of rows added."""
     existing = existing_dates if existing_dates is not None else load_existing_dates(csv_path)
     rows_to_add = [row for row in new_rows if row[0] not in existing]
     if not rows_to_add:
         return 0
 
-    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with csv_path.open("a", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["Date", "Close"])
-        writer.writerows(rows_to_add)
+    header, rows = _read_csv_rows(csv_path)
+    merged = sorted([*rows, *rows_to_add], key=lambda row: row[0])
+    _write_csv_atomic(csv_path, [header or ["Date", "Close"], *merged])
     return len(rows_to_add)
 
 
 def deduplicate_csv(csv_path: Path) -> int:
-    """Remove duplicate dates, keeping the last value. Returns rows removed."""
-    if not csv_path.exists():
-        return 0
-
-    with csv_path.open(newline="") as f:
-        reader = csv.reader(f)
-        header = next(reader, None)
-        rows = [row for row in reader if row]
+    """Remove duplicate dates (keeping the last value) and restore date order. Returns rows removed."""
+    header, rows = _read_csv_rows(csv_path)
 
     seen: Dict[str, List[str]] = {}
     for row in rows:
         if row and row[0]:
             seen[row[0]] = row
 
-    cleaned = list(seen.values())
-    removed = len(rows) - len(cleaned)
-    if removed > 0:
-        with csv_path.open("w", newline="") as f:
-            writer = csv.writer(f)
-            if header:
-                writer.writerow(header)
-            writer.writerows(cleaned)
-    return removed
+    cleaned = sorted(seen.values(), key=lambda row: row[0])
+    if cleaned != rows:
+        _write_csv_atomic(csv_path, [*([header] if header else []), *cleaned])
+    return len(rows) - len(cleaned)
 
 
 def read_btc_dates(btc_csv_path: Path) -> List[str]:
@@ -338,10 +387,7 @@ def build_aligned_asset_rows(
 
 def write_assets_csv(csv_path: Path, rows: Sequence[Dict[str, str]]) -> None:
     fieldnames = ["Date", *ASSET_SYMBOLS.keys()]
-    with csv_path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    _write_csv_atomic(csv_path, [fieldnames, *([row[name] for name in fieldnames] for row in rows)])
 
 
 def update_btc_csv(
@@ -379,10 +425,34 @@ def update_assets_csv(
     )
 
 
+def _admin_headers() -> Dict[str, str]:
+    """X-API-Key for the backend's admin routes, when ADMIN_API_KEY is set for this process."""
+    key = (os.getenv("ADMIN_API_KEY") or "").strip()
+    return {"X-API-Key": key} if key else {}
+
+
+def backend_is_behind_csv(
+    backend_base_url: str,
+    btc_csv_path: Path,
+    session: Optional[requests.Session] = None,
+) -> bool:
+    """True when a running backend serves an older last close than the CSV (an earlier refit was missed)."""
+    dates = read_btc_dates(btc_csv_path)
+    if not dates:
+        return False
+    try:
+        resp = (session or requests).get(f"{backend_base_url.rstrip('/')}/health", timeout=10)
+        resp.raise_for_status()
+        served = resp.json().get("data_end_date")
+    except Exception:
+        return False
+    return served is None or served < max(dates)
+
+
 def trigger_refit(backend_base_url: str, session: Optional[requests.Session] = None) -> Optional[str]:
     url = f"{backend_base_url.rstrip('/')}/refit"
     http = session or requests
-    resp = http.post(url, timeout=60)
+    resp = http.post(url, headers=_admin_headers(), timeout=60)
     resp.raise_for_status()
     return resp.json().get("data_end_date")
 
@@ -393,7 +463,7 @@ def trigger_correlations_reload(
 ) -> bool:
     url = f"{backend_base_url.rstrip('/')}/correlations/reload"
     http = session or requests
-    resp = http.post(url, timeout=60)
+    resp = http.post(url, headers=_admin_headers(), timeout=60)
     resp.raise_for_status()
     return resp.json().get("status") == "success"
 
@@ -427,41 +497,60 @@ def run_update(
     skip_sense_check: bool = False,
     session: Optional[requests.Session] = None,
 ) -> DataUpdateSummary:
-    """Update BTC + asset CSVs, then refresh backend state."""
-    backfill_result = (
-        maybe_backfill_btc_csv(btc_csv_path=btc_csv_path, session=session)
-        if backfill_btc
-        else BtcBackfillResult(rows_prepended=0)
-    )
-    btc_result = update_btc_csv(
-        btc_csv_path=btc_csv_path,
-        days=btc_days,
-        api_key=api_key,
-        session=session,
-    )
-    assets_result = update_assets_csv(
-        assets_csv_path=assets_csv_path,
-        btc_csv_path=btc_csv_path,
-        asset_days=asset_days,
-        session=session,
-    )
+    """Update BTC + asset CSVs, then refresh backend state.
+
+    Each source is independent: one that fails is recorded in ``errors`` and leaves its
+    CSV as it was, while the other still updates and the backend still refits.
+    """
+    errors: List[str] = []
+    backfill_result = BtcBackfillResult(rows_prepended=0)
+    btc_result: Optional[BtcUpdateResult] = None
+    assets_result: Optional[AssetsUpdateResult] = None
+
+    if backfill_btc:
+        try:
+            backfill_result = maybe_backfill_btc_csv(btc_csv_path=btc_csv_path, session=session)
+        except Exception as exc:
+            errors.append(f"Bitcoin backfill failed: {exc}")
+    try:
+        btc_result = update_btc_csv(
+            btc_csv_path=btc_csv_path,
+            days=btc_days,
+            api_key=api_key,
+            session=session,
+        )
+    except Exception as exc:
+        errors.append(f"Bitcoin update failed: {exc}")
+    try:
+        assets_result = update_assets_csv(
+            assets_csv_path=assets_csv_path,
+            btc_csv_path=btc_csv_path,
+            asset_days=asset_days,
+            session=session,
+        )
+    except Exception as exc:
+        errors.append(f"Asset update failed: {exc}")
 
     refit_date: Optional[str] = None
+    refit_attempted = False
     correlations_reloaded = False
-    btc_changed = btc_result.rows_added > 0 or backfill_result.rows_prepended > 0
+    btc_changed = backfill_result.rows_prepended > 0 or (
+        btc_result is not None and (btc_result.rows_added > 0 or btc_result.duplicates_removed > 0)
+    )
 
     if not skip_refit:
-        if btc_changed:
+        if btc_changed or backend_is_behind_csv(backend_url, btc_csv_path, session=session):
+            refit_attempted = True
             try:
                 refit_date = trigger_refit(backend_url, session=session)
-            except Exception:
-                refit_date = None
+            except Exception as exc:
+                errors.append(f"Backend refit failed: {exc}")
 
         if not skip_correlations_reload:
             try:
                 correlations_reloaded = trigger_correlations_reload(backend_url, session=session)
-            except Exception:
-                correlations_reloaded = False
+            except Exception as exc:
+                errors.append(f"Correlation reload failed: {exc}")
 
     return DataUpdateSummary(
         backfill=backfill_result,
@@ -469,4 +558,6 @@ def run_update(
         assets=assets_result,
         refit_date=refit_date,
         correlations_reloaded=correlations_reloaded,
+        refit_attempted=refit_attempted,
+        errors=errors,
     )

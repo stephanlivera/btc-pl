@@ -7,16 +7,17 @@ This is Option 2 (Full Curve Generation Backend).
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .asset_correlations import AssetCorrelationModel
 from .monte_carlo import (
@@ -36,6 +37,8 @@ from .monte_carlo import (
 )
 from .live_price import LivePriceCache
 from .quantile_model import FLOOR_QUANTILE, QuantilePowerLawModel
+
+logger = logging.getLogger(__name__)
 
 # Configurable data paths (Docker / Render / Vercel). Repo root = parent of backend/.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -57,7 +60,33 @@ ASSETS_PATH = _resolve_csv_path("ASSETS_DAILY_CSV_PATH", DEFAULT_ASSETS_PATH)
 
 model = QuantilePowerLawModel(quantiles=[0.10, 0.25, 0.50, 0.75, 0.90])
 correlation_model = AssetCorrelationModel(assets_path=ASSETS_PATH, btc_path=DATA_PATH)
-live_prices = LivePriceCache()
+# Swapping in a refitted model is atomic; this only stops two refits running at once.
+_refit_lock = threading.Lock()
+
+# A live quote this many times above or below the last close is a bad tick, not a market move.
+MAX_LIVE_TO_CLOSE_RATIO = 3.0
+
+
+def _live_price_is_plausible(price: float) -> bool:
+    df = model.df
+    if df is None or df.empty:
+        return True
+    last_close = float(df["Close"].iloc[-1])
+    return last_close / MAX_LIVE_TO_CLOSE_RATIO <= price <= last_close * MAX_LIVE_TO_CLOSE_RATIO
+
+
+live_prices = LivePriceCache(is_plausible=_live_price_is_plausible)
+
+
+async def _current_model() -> QuantilePowerLawModel:
+    """The model in service. Handlers take it once, so a refit cannot change it mid-request."""
+    return model
+
+
+def _failure(action: str, status_code: int) -> HTTPException:
+    """Log the active exception and return a generic error (raw text can expose server paths)."""
+    logger.exception("%s failed", action)
+    return HTTPException(status_code=status_code, detail=f"{action} failed.")
 
 
 def _warm_caches_background() -> None:
@@ -106,7 +135,14 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Bitcoin Power Law Quantile Curves", lifespan=lifespan)
+# Interactive docs stay on unless DISABLE_API_DOCS=1.
+_DOCS_OPTIONS = (
+    {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    if (os.getenv("DISABLE_API_DOCS") or "").strip().lower() in ("1", "true", "yes")
+    else {}
+)
+
+app = FastAPI(title="Bitcoin Power Law Quantile Curves", lifespan=lifespan, **_DOCS_OPTIONS)
 
 app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
@@ -148,7 +184,13 @@ async def add_cache_headers(request: Request, call_next):
     return response
 
 
+# Set by reverse proxies (Caddy adds X-Forwarded-* by default). A visitor can add these
+# headers but cannot remove the ones the proxy sets.
+_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded")
+
+
 def _require_admin_auth(
+    request: Request,
     authorization: Optional[str] = Header(default=None),
     x_api_key: Optional[str] = Header(default=None),
 ) -> None:
@@ -156,7 +198,8 @@ def _require_admin_auth(
 
     - When ADMIN_API_KEY is set, callers must send it via X-API-Key or Bearer token.
     - In hosted prod (RENDER / VERCEL_ENV) without ADMIN_API_KEY, mutations are disabled (403).
-    - In local dev / pytest without ADMIN_API_KEY, mutations remain open for convenience.
+    - Otherwise, without ADMIN_API_KEY, only direct callers are allowed: local dev, pytest and
+      the updater on the same host. Requests relayed by a reverse proxy get a 403.
     """
     expected = (os.getenv("ADMIN_API_KEY") or "").strip()
     if not expected:
@@ -164,6 +207,11 @@ def _require_admin_auth(
             raise HTTPException(
                 status_code=403,
                 detail="Admin endpoints disabled in production unless ADMIN_API_KEY is configured.",
+            )
+        if any(name in request.headers for name in _PROXY_HEADERS):
+            raise HTTPException(
+                status_code=403,
+                detail="Admin endpoints are not available through the proxy unless ADMIN_API_KEY is configured.",
             )
         return
 
@@ -180,26 +228,44 @@ def _require_admin_auth(
 def refit_model():
     """Reload the CSV and refit the quantile models.
     Call this after running the update script to refresh the curves.
+
+    Fits a separate instance and swaps it in only on success, so requests never see a
+    half-fitted model and a failed refit leaves the previous one serving.
     """
-    try:
-        model.refit(DATA_PATH)
-        _warm_caches_background()
-        return {
-            "status": "success",
-            "data_end_date": str(model.data_end_date),
-            "last_fit_date": str(model.last_fit_date),
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    global model
+    with _refit_lock:
+        try:
+            fresh = QuantilePowerLawModel(quantiles=list(model.quantiles))
+            fresh.refit(DATA_PATH)
+        except Exception:
+            raise _failure("Refit", 500)
+        model = fresh
+    _warm_caches_background()
+    return {
+        "status": "success",
+        "data_end_date": str(fresh.data_end_date),
+        "last_fit_date": str(fresh.last_fit_date),
+    }
+
+
+# Request bounds. Generous next to what the UI asks for (curves to about day 10,300 at step 1
+# with up to 7 quantiles) but small enough that one request cannot exhaust memory.
+MAX_CURVE_DAY = 15_000  # early 2050
+MAX_HISTORY_DAY = 100_000
+MAX_STEP_DAYS = 3650
+MAX_CURVE_QUANTILES = 10
 
 
 @app.get("/curves")
 def get_curves(
-    start_days: int = Query(..., description="Start day (days since 2009-01-03)"),
-    end_days: int = Query(..., description="End day (inclusive)"),
-    step: int = Query(7, description="Step size in days (1 = daily, 7 = weekly, etc.)"),
-    quantiles: List[float] = Query([0.25, 0.50, 0.75], description="Quantiles to return"),
+    start_days: int = Query(..., ge=1, le=MAX_CURVE_DAY, description="Start day (days since 2009-01-03)"),
+    end_days: int = Query(..., ge=1, le=MAX_CURVE_DAY, description="End day (inclusive)"),
+    step: int = Query(7, ge=1, le=MAX_STEP_DAYS, description="Step size in days (1 = daily, 7 = weekly, etc.)"),
+    quantiles: List[float] = Query(
+        [0.25, 0.50, 0.75], max_length=MAX_CURVE_QUANTILES, description="Quantiles to return"
+    ),
     parallel: bool = Query(True, description="Use Q50 central trend with parallel downside bands and smooth asymmetric upside exponential decay (strongly recommended)"),
+    model: QuantilePowerLawModel = Depends(_current_model),
 ):
     """
     Return full price curves for the requested quantiles and day range.
@@ -216,8 +282,8 @@ def get_curves(
         curves = model.predict_curve(
             start_days, end_days, step=step, quantiles=quantiles, parallel=parallel
         )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise _failure("Curve calculation", 400)
 
     return {
         "meta": {
@@ -233,7 +299,7 @@ def get_curves(
 
 
 @app.get("/parameters")
-def get_parameters():
+def get_parameters(model: QuantilePowerLawModel = Depends(_current_model)):
     """Return the fitted a and b coefficients for each quantile."""
     if not model.results:
         raise HTTPException(status_code=503, detail="Model not fitted yet.")
@@ -282,7 +348,7 @@ def get_parameters():
 
 
 @app.get("/stats")
-def get_model_stats():
+def get_model_stats(model: QuantilePowerLawModel = Depends(_current_model)):
     """Statistical summary of the central (Q50) power law fit.
 
     Returns R² (OLS on log-log), Pearson correlation, exponent β with 95% CI,
@@ -295,13 +361,13 @@ def get_model_stats():
         raise HTTPException(status_code=503, detail="Model not fitted yet.")
     try:
         summary = model.get_statistical_summary()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _failure("Statistics calculation", 500)
     return summary
 
 
 @app.get("/health")
-def health():
+def health(model: QuantilePowerLawModel = Depends(_current_model)):
     data_start_date = None
     if model.df is not None and not model.df.empty:
         data_start_date = str(model.df["Date"].min().date())
@@ -316,10 +382,12 @@ def health():
 
 @app.get("/conditional-returns")
 def get_conditional_returns(
-    horizons: List[int] = Query(
+    horizons: List[Annotated[int, Field(ge=1, le=3650)]] = Query(
         [91, 183, 365, 730],
+        max_length=8,
         description="Forward horizons in days (e.g. 91=~3 months, 365=1 year)",
     ),
+    model: QuantilePowerLawModel = Depends(_current_model),
 ):
     """Empirical forward returns grouped by power-law quantile regime bucket."""
     if not model.results:
@@ -329,8 +397,8 @@ def get_conditional_returns(
         )
     try:
         return model.get_conditional_forward_returns(horizons=horizons)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise _failure("Forward return calculation", 400)
 
 
 @app.get("/current")
@@ -339,6 +407,7 @@ def get_current(
         False,
         description="Include k-nearest historical analog multipliers (expensive; not used by the UI)",
     ),
+    model: QuantilePowerLawModel = Depends(_current_model),
 ):
     """Return the latest price's empirical quantile rank vs the power law model.
 
@@ -352,8 +421,8 @@ def get_current(
         )
     try:
         position = model.get_current_position()
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise _failure("Current position calculation", 400)
 
     analog_projections = None
     if include_analogs:
@@ -399,7 +468,7 @@ def get_current(
 
 
 @app.get("/live")
-def get_live():
+def get_live(model: QuantilePowerLawModel = Depends(_current_model)):
     """Intraday spot price placed against the fitted daily model (no refit, nothing persisted).
 
     The quote is cached server-side (LIVE_PRICE_TTL_SECONDS, default 300 s), so upstream
@@ -413,8 +482,8 @@ def get_live():
         raise HTTPException(status_code=503, detail="Live price unavailable.")
     try:
         position = model.get_live_position(quote.price, quote.fetched_at)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _failure("Live position calculation", 500)
     return {
         "meta": {
             "source": quote.source,
@@ -428,7 +497,7 @@ def get_live():
 
 
 @app.get("/floor")
-def get_floor():
+def get_floor(model: QuantilePowerLawModel = Depends(_current_model)):
     """Q1 floor line statistics: today's floor, closes below it, closest approaches by era,
     and the price ÷ floor series for the floor card."""
     if not model.results:
@@ -438,14 +507,14 @@ def get_floor():
         )
     try:
         return model.get_floor_summary()
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise _failure("Floor calculation", 400)
 
 
 @app.get("/correlations")
 def get_correlations(
-    window: int = Query(90, description="Rolling window in trading days for the chart series"),
-    step: int = Query(7, description="Downsample step for chart points (1 = daily)"),
+    window: int = Query(90, ge=5, le=1260, description="Rolling window in trading days for the chart series"),
+    step: int = Query(7, ge=1, le=365, description="Downsample step for chart points (1 = daily)"),
 ):
     """
     Rolling log-return correlations between Bitcoin and major asset classes.
@@ -454,13 +523,10 @@ def get_correlations(
     """
     try:
         return correlation_model.get_summary(window=window, step=step)
-    except FileNotFoundError as e:
-        raise HTTPException(
-            status_code=503,
-            detail=str(e),
-        )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError:
+        raise _failure("Loading correlation data", 503)
+    except Exception:
+        raise _failure("Correlation calculation", 400)
 
 
 @app.post("/correlations/reload", dependencies=[Depends(_require_admin_auth)])
@@ -472,8 +538,14 @@ def reload_correlations():
             "status": "success",
             "data_end_date": correlation_model.data_end_date,
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _failure("Correlation reload", 500)
+
+
+# The UI simulates in the browser, so this route only needs room for occasional API use:
+# paths x days caps one request at about 24 MB of shocks (500 paths still reach 15 years).
+MAX_SIMULATION_CELLS = 3_000_000
+_simulation_slots = threading.BoundedSemaphore(2)
 
 
 class MonteCarloSimulateRequest(BaseModel):
@@ -485,9 +557,15 @@ class MonteCarloSimulateRequest(BaseModel):
     n_paths: int = Field(DEFAULT_N_PATHS, ge=MIN_PATHS, le=MAX_PATHS)
     soft_floor: bool = False
     shock: Literal["normal", "student_t"] = "normal"
-    seed: Optional[int] = None
+    seed: Optional[int] = Field(None, ge=0)
     output_step: int = Field(7, ge=1, le=30)
     sample_paths: int = Field(16, ge=0, le=MAX_SAMPLE_PATHS)
+
+    @model_validator(mode="after")
+    def _limit_total_work(self) -> "MonteCarloSimulateRequest":
+        if self.n_paths * self.horizon_days > MAX_SIMULATION_CELLS:
+            raise ValueError(f"n_paths x horizon_days must not exceed {MAX_SIMULATION_CELLS:,}")
+        return self
 
 
 @app.get("/monte-carlo/calibration")
@@ -500,6 +578,7 @@ def get_monte_carlo_calibration(
         True,
         description="Include trailing daily close history points (set false when frontend already has history)",
     ),
+    model: QuantilePowerLawModel = Depends(_current_model),
 ):
     """Q50 residual series + OU defaults for the Monte Carlo futures card.
 
@@ -519,17 +598,26 @@ def get_monte_carlo_calibration(
             include_residuals=include_residuals,
             include_history=include_history,
         )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise _failure("Monte Carlo calibration", 400)
 
 
 @app.post("/monte-carlo/simulate")
-def post_monte_carlo_simulate(req: MonteCarloSimulateRequest):
+def post_monte_carlo_simulate(
+    req: MonteCarloSimulateRequest,
+    model: QuantilePowerLawModel = Depends(_current_model),
+):
     """Run an OU residual ensemble around the live Q50 power-law trend."""
     if not model.results:
         raise HTTPException(
             status_code=503,
             detail="Model not fitted yet. Call /refit or restart the service after ensuring btc_daily.csv exists.",
+        )
+    if not _simulation_slots.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503,
+            detail="Simulator busy, try again shortly.",
+            headers={"Retry-After": "5"},
         )
     try:
         return run_simulation(
@@ -546,21 +634,24 @@ def post_monte_carlo_simulate(req: MonteCarloSimulateRequest):
             output_step=req.output_step,
             sample_paths=req.sample_paths,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except ValueError:
+        raise _failure("Simulation", 400)
+    except Exception:
+        raise _failure("Simulation", 500)
+    finally:
+        _simulation_slots.release()
 
 
 @app.get("/historical")
 def get_historical(
-    start_days: int = Query(..., description="Start day (days since 2009-01-03)"),
-    end_days: int = Query(..., description="End day (inclusive)"),
-    step: int = Query(1, description="Downsampling step (1 = every day, 7 = weekly, etc.)"),
+    start_days: int = Query(..., ge=0, le=MAX_HISTORY_DAY, description="Start day (days since 2009-01-03)"),
+    end_days: int = Query(..., ge=0, le=MAX_HISTORY_DAY, description="End day (inclusive)"),
+    step: int = Query(1, ge=1, le=MAX_STEP_DAYS, description="Downsampling step (1 = every day, 7 = weekly, etc.)"),
     format: Literal["points", "compact"] = Query(
         "points",
         description="Response format: 'points' ([{x,y}]) or 'compact' (parallel days/closes arrays)",
     ),
+    model: QuantilePowerLawModel = Depends(_current_model),
 ):
     """
     Return actual historical daily close prices within the requested day range.
@@ -582,8 +673,8 @@ def get_historical(
                 "closes": closes_list,
             }
         points = model.get_historical_data(start_days, end_days, step=step)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise _failure("Historical data lookup", 400)
 
     return {
         "meta": {
@@ -600,5 +691,5 @@ def get_historical(
 # while local dev and tests keep using unprefixed paths (e.g. /health).
 if os.getenv("VERCEL_ENV"):
     _api = app
-    app = FastAPI(title="Bitcoin Power Law Quantile Curves", lifespan=lifespan)
+    app = FastAPI(title="Bitcoin Power Law Quantile Curves", lifespan=lifespan, **_DOCS_OPTIONS)
     app.mount("/api", _api)

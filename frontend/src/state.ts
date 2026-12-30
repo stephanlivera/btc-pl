@@ -7,6 +7,8 @@ export const state = {
   // Fallback "now" value; overwritten by fetchLatestDataDay() on startup.
   currentLatestDays: 6355,
   currentDataEndDate: null as string | null,
+  /** Data end date + fit date from /health; cache-busts the model endpoints. */
+  modelVersion: null as string | null,
 
   currentRange: '5y' as 'all' | '5y' | '3y' | '1y',
   showBands: true,

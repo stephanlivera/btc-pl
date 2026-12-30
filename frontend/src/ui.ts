@@ -61,9 +61,24 @@ export function setAppLoadingMessage(message: string) {
 
 export function showAppLoading(message?: string) {
   const banner = document.getElementById('app-loading-banner');
-  banner?.classList.remove('is-hidden');
+  banner?.classList.remove('is-hidden', 'is-error');
+  document.getElementById('app-retry-btn')?.classList.add('hidden');
   if (message) setAppLoadingMessage(message);
   startSlowLoadHint();
+}
+
+/** Turn the loading banner into an error with a Retry button; it stays until a load succeeds. */
+export function showAppError(message: string, onRetry: () => void) {
+  clearSlowLoadHint();
+  document.getElementById('app-loading-hint')?.classList.add('hidden');
+  document.getElementById('app-loading-banner')?.classList.remove('is-hidden');
+  document.getElementById('app-loading-banner')?.classList.add('is-error');
+  setAppLoadingMessage(message);
+  const btn = document.getElementById('app-retry-btn');
+  if (btn) {
+    btn.classList.remove('hidden');
+    btn.onclick = onRetry;
+  }
 }
 
 export function hideAppLoading() {
@@ -80,8 +95,15 @@ export function setChartLoading(overlayId: string, visible: boolean, message?: s
     const msgEl = overlay.querySelector('.chart-loading-message');
     if (msgEl) msgEl.textContent = message;
   }
+  overlay.classList.remove('is-error');
   overlay.classList.toggle('is-visible', visible);
   overlay.setAttribute('aria-hidden', visible ? 'false' : 'true');
+}
+
+/** Cover the chart with an error message (no spinner). Cleared by the next setChartLoading(). */
+export function setChartError(overlayId: string, message: string) {
+  setChartLoading(overlayId, true, message);
+  document.getElementById(overlayId)?.classList.add('is-error');
 }
 
 // --- UI Helpers ---
@@ -89,6 +111,7 @@ export function setChartLoading(overlayId: string, visible: boolean, message?: s
 export function updateRangeButtons() {
   document.querySelectorAll('.range-btn').forEach(btn => {
     const el = btn as HTMLElement;
+    el.setAttribute('aria-pressed', String(el.dataset.range === state.currentRange));
     if (el.dataset.range === state.currentRange) {
       el.classList.add(tu.segActive);
       el.classList.remove(tu.segIdle);
@@ -102,6 +125,7 @@ export function updateRangeButtons() {
 export function updateBandsToggle() {
   const btn = document.getElementById('bands-toggle')!;
   const indicator = document.getElementById('bands-indicator')!;
+  btn.setAttribute('aria-pressed', String(state.showBands));
 
   if (state.showBands) {
     btn.classList.remove(tu.toggleOff);
@@ -119,6 +143,7 @@ export function updateBandsToggle() {
 export function updateOuterBandsToggle() {
   const btn = document.getElementById('outer-bands-toggle')!;
   const indicator = document.getElementById('outer-bands-indicator')!;
+  btn.setAttribute('aria-pressed', String(state.showOuterBands));
 
   if (state.showOuterBands) {
     btn.classList.remove(tu.toggleOff);

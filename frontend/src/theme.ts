@@ -9,7 +9,7 @@ export const terminal = {
   borderMuted: '#1e2433',
   text: '#e2e8f0',
   textMuted: '#94a3b8',
-  textDim: '#64748b',
+  textDim: '#7b8ba3',
   accent: '#f59e0b',
   accentBright: '#fbbf24',
   cyan: '#22d3ee',

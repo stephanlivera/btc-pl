@@ -302,7 +302,7 @@ def test_get_current_position_returns_sensible_values(fitted_model):
     assert "residual" in pos
     assert "quantile" in pos
     assert 0.0 <= pos["quantile"] <= 1.0
-    assert "quantile_label" in pos and pos["quantile_label"].startswith("Q")
+    assert "quantile_label" in pos and pos["quantile_label"].startswith(("Q", "below Q1"))
     assert "date" in pos and pos["date"]
     assert "days" in pos and pos["days"] > 0
 
@@ -336,9 +336,10 @@ def test_get_time_below_quantile(fitted_model):
     central_log = central_a + central_b * subset["log_days"].to_numpy(dtype=float)
     raw_res = subset["log_close"].to_numpy(dtype=float) - central_log
     std_res = fitted_model._standardize_residuals(raw_res, subset["days"].to_numpy(dtype=float))
-    ranks = np.searchsorted(fitted_model._sorted_std_residuals, std_res, side="right") / fitted_model._sorted_std_residuals.size
-    manual_count = int((ranks <= pos["quantile"]).sum())
+    manual_count = int((std_res <= std_res[-1]).sum())
     assert stats["days_at_or_below"] == manual_count
+    # The count and the headline rank are the same number, before /current rounds the rank.
+    assert pos["quantile"] == round(manual_count / len(subset), 4)
     assert stats["total_days"] == len(subset)
     assert stats["modern_era"] is not None
     assert stats["modern_era"]["since_date"] == "2013-01-01"
