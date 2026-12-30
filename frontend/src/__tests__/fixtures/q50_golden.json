@@ -1,5 +1,5 @@
 {
-  "_comment": "Regenerate from fitted model after major btc_daily.csv refits. Frontend and backend must agree on latest-day rank.",
+  "_comment": "Regenerate from fitted model after major btc_daily.csv refits or corrections. Frontend and backend must agree on latest-day rank. Updated 2026-12-30 after correcting daily closes from 2026-05-22 onward.",
   "data_end_date": "2026-07-24",
   "q50": {
     "intercept": -17.156472287074994,
@@ -9,12 +9,12 @@
   "latest_position": {
     "date": "2026-07-24",
     "days": 6411,
-    "actual_price": 65098.47,
-    "quantile": 0.0258,
-    "quantile_label": "Q3",
-    "residual": -0.300537,
+    "actual_price": 64083.32,
+    "quantile": 0.0181,
+    "quantile_label": "Q2",
+    "residual": -0.307363,
     "model_q50": 130049.31,
-    "deviation_pct": -49.94
+    "deviation_pct": -50.72
   },
   "golden_dates": [
     {
