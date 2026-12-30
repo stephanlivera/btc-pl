@@ -48,7 +48,7 @@ def test_current_endpoint_returns_position_and_quantile():
     pos = data["position"]
     assert "actual_price" in pos and pos["actual_price"] > 0
     assert "quantile" in pos and 0.0 <= pos["quantile"] <= 1.0
-    assert "quantile_label" in pos and pos["quantile_label"].startswith("Q")
+    assert "quantile_label" in pos and pos["quantile_label"].startswith(("Q", "below Q1"))
     assert "deviation_pct" in pos
     assert "model_q50" in pos
     assert data["meta"].get("ref_days") is not None

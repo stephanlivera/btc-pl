@@ -15,6 +15,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from .bounded_cache import BoundedCache
+
 DEFAULT_ASSETS_PATH = Path(__file__).parent.parent / "assets_daily.csv"
 DEFAULT_BTC_PATH = Path(__file__).parent.parent / "btc_daily.csv"
 
@@ -50,7 +52,7 @@ class AssetCorrelationModel:
         self.data_end_date: Optional[str] = None
         self._lock = threading.Lock()
         self._current_cache: Dict[Tuple[int, ...], List[dict]] = {}
-        self._summary_cache: Dict[Tuple[int, int], dict] = {}
+        self._summary_cache = BoundedCache()
 
     def load(self) -> pd.DataFrame:
         if not self.btc_path.exists():
@@ -84,7 +86,7 @@ class AssetCorrelationModel:
         self.returns_df = returns
         self.data_end_date = returns.index[-1].strftime("%Y-%m-%d")
         self._current_cache = {}
-        self._summary_cache = {}
+        self._summary_cache = BoundedCache()
         return returns
 
     def ensure_loaded(self) -> pd.DataFrame:
@@ -96,11 +98,8 @@ class AssetCorrelationModel:
             return self.returns_df
 
     def reload(self) -> pd.DataFrame:
+        # load() only replaces state once the new files parse, so a bad CSV keeps the old data.
         with self._lock:
-            self.returns_df = None
-            self.data_end_date = None
-            self._current_cache = {}
-            self._summary_cache = {}
             return self.load()
 
     @staticmethod
@@ -108,10 +107,11 @@ class AssetCorrelationModel:
         return btc_returns.rolling(window=window, min_periods=window).corr(asset_returns)
 
     def get_current_correlations(self, windows: Optional[List[int]] = None) -> List[dict]:
+        current_cache = self._current_cache
         returns = self.ensure_loaded()
         windows = windows or DEFAULT_WINDOWS
         key = tuple(int(w) for w in windows)
-        cached = self._current_cache.get(key)
+        cached = current_cache.get(key)
         if cached is not None:
             return cached
 
@@ -134,7 +134,7 @@ class AssetCorrelationModel:
                     val = btc.iloc[-w:].corr(series.iloc[-w:])
                 entry["windows"][str(w)] = None if pd.isna(val) else round(float(val), 4)
             rows.append(entry)
-        self._current_cache[key] = rows
+        current_cache[key] = rows
         return rows
 
     def get_correlation_series(
@@ -166,9 +166,11 @@ class AssetCorrelationModel:
         return series
 
     def get_summary(self, window: int = 90, step: int = 7) -> dict:
+        # Taken before the data: if a reload swaps both, this result lands in the discarded cache.
+        summary_cache = self._summary_cache
         returns = self.ensure_loaded()
         cache_key = (int(window), int(step))
-        cached = self._summary_cache.get(cache_key)
+        cached = summary_cache.get(cache_key)
         if cached is not None:
             return cached
         summary = {
@@ -186,5 +188,5 @@ class AssetCorrelationModel:
             "current": self.get_current_correlations(),
             "series": self.get_correlation_series(window=window, step=step),
         }
-        self._summary_cache[cache_key] = summary
+        summary_cache[cache_key] = summary
         return summary

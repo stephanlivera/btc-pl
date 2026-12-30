@@ -2,18 +2,18 @@
 import './terminal-bloomberg.css';
 import {
   fetchLatestDataDay,
-  fetchModelParametersShared,
-  fetchCurrentPositionShared,
   updateDataFreshnessDisplay,
 } from './api';
 import {
   showAppLoading,
+  showAppError,
   hideAppLoading,
   setAppLoadingMessage,
   updateBandsToggle,
   updateOuterBandsToggle,
   updateFloorToggle,
 } from './ui';
+import { Chart } from './chart';
 import { loadAndRender } from './mainChart';
 import { state } from './state';
 import {
@@ -37,9 +37,8 @@ async function getMainChartPngBlob(): Promise<Blob | null> {
   if (!state.chart) return null;
   // Force a full render so custom plugins (background, today marker, etc.) are in the export.
   state.chart.update('none');
-  const dataUrl = state.chart.toBase64Image('image/png', 1);
-  const res = await fetch(dataUrl);
-  return res.blob();
+  const canvas: HTMLCanvasElement = state.chart.canvas;
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
 }
 
 function setupMainChartExport() {
@@ -136,6 +135,25 @@ function setupMainChartFullscreen() {
   document.addEventListener('fullscreenchange', updateButtonState);
 }
 
+let coreFailed = false;
+
+/** Redraw the chart. After a failed start this is also a retry of everything above the fold. */
+async function refreshMainChart(range = state.currentRange) {
+  if (coreFailed) {
+    state.currentRange = range;
+    await loadCore();
+  } else {
+    await loadAndRender(range);
+  }
+}
+
+/** Print layout resizes the canvases, which clears them; redraw at the new size straight away. */
+function setupPrint() {
+  const resizeAll = () => Object.values(Chart.instances).forEach((chart) => chart.resize());
+  window.addEventListener('beforeprint', resizeAll);
+  window.addEventListener('afterprint', resizeAll);
+}
+
 function setupControls() {
   setupMainChartExport();
   setupMainChartCopy();
@@ -144,7 +162,7 @@ function setupControls() {
   document.querySelectorAll('.range-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const range = (btn as HTMLElement).dataset.range as 'all' | '5y' | '3y' | '1y';
-      loadAndRender(range);
+      void refreshMainChart(range);
     });
   });
 
@@ -152,7 +170,7 @@ function setupControls() {
   toggleBtn.addEventListener('click', () => {
     state.showBands = !state.showBands;
     updateBandsToggle();
-    loadAndRender(state.currentRange);
+    void refreshMainChart();
     loadYearEndProjections();
   });
 
@@ -160,7 +178,7 @@ function setupControls() {
   outerToggleBtn.addEventListener('click', () => {
     state.showOuterBands = !state.showOuterBands;
     updateOuterBandsToggle();
-    loadAndRender(state.currentRange);
+    void refreshMainChart();
     loadYearEndProjections();
   });
 
@@ -168,7 +186,7 @@ function setupControls() {
   floorToggleBtn?.addEventListener('click', () => {
     state.showFloor = !state.showFloor;
     updateFloorToggle();
-    loadAndRender(state.currentRange);
+    void refreshMainChart();
     loadYearEndProjections();
   });
 
@@ -206,28 +224,44 @@ async function init() {
   initMotion();
   revealStaggerSequence();
   setupControls();
+  setupPrint();
+  await loadCore();
+}
+
+/** Load everything above the fold. Retry re-runs this, so it must be safe to call again. */
+async function loadCore() {
+  coreFailed = false;
   showAppLoading('Connecting to analysis server…');
 
-  // Kick off /health, /parameters, and /current concurrently (no serial waterfall).
-  const paramsWarm = fetchModelParametersShared().catch(() => null);
-  const currentWarm = fetchCurrentPositionShared().catch(() => null);
-
+  // /health comes first: it names the data version that the other URLs and caches are keyed on.
   await fetchLatestDataDay();
   updateDataFreshnessDisplay();
   setAppLoadingMessage('Loading power law chart and price data…');
 
   // Above-the-fold + fast client-computed cards run in parallel immediately.
-  await Promise.allSettled([
-    paramsWarm,
-    currentWarm,
-    loadAndRender('5y'),
-    loadTimeBelowQuantileCard(),
-    loadYearEndProjections(),
-    loadBitcoinStatsCard(),
-    loadBitcoinCAGRCard(),
+  const [chartOk] = await Promise.all([
+    loadAndRender(state.currentRange),
+    Promise.allSettled([
+      loadTimeBelowQuantileCard(),
+      loadYearEndProjections(),
+      loadBitcoinStatsCard(),
+      loadBitcoinCAGRCard(),
+    ]),
   ]);
 
+  if (!chartOk) {
+    coreFailed = true;
+    showAppError('The analysis server is not responding right now. It may be restarting.', () => void loadCore());
+    return;
+  }
   hideAppLoading();
+  loadRestOnce();
+}
+
+let restStarted = false;
+function loadRestOnce() {
+  if (restStarted) return;
+  restStarted = true;
   startLivePolling();
 
   // Below-the-fold analysis panels load lazily as the user approaches them.

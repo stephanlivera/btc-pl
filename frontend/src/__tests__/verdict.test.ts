@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { buildRailHtml, buildVerdictHeadline, describeGap, verdictQuantileLabel } from '../verdict';
+import { buildRailHtml, buildVerdictHeadline, describeGap } from '../verdict';
+import { buildLiveStripHtml } from '../live';
+import { positionLabel } from '../utils';
 
 describe('verdict headline', () => {
   it('describes a cheap reading by the share of days that were richer', () => {
@@ -15,8 +17,26 @@ describe('verdict headline', () => {
   });
 
   it('never shows Q0 or Q100', () => {
-    expect(verdictQuantileLabel(0.001)).toBe('Q1');
-    expect(verdictQuantileLabel(0.999)).toBe('Q99');
+    expect(positionLabel(0.001, false)).toBe('Q1');
+    expect(positionLabel(0.999, false)).toBe('Q99');
+  });
+
+  it('says how far a price is below the floor instead of "at Q1"', () => {
+    expect(positionLabel(0.005, true)).toBe('below Q1');
+    const { lead, label, rest } = buildVerdictHeadline(0.005, 0.5, -18.73);
+    expect(lead + label + rest).toBe(
+      'Bitcoin is 18.7% below its Q1 floor, cheaper against its trend than on 99.5% of days.',
+    );
+    expect(buildVerdictHeadline(0.01, 1.0, -0.02).label).toBe('just below');
+  });
+
+  it('uses the same wording for the live price', () => {
+    const live = {
+      actual_price: 49_000, floor_q1: 60_277, floor_gap_pct: -18.7, deviation_pct: -65.6, model_q50: 142_413,
+      days: 6569, as_of: '2026-12-30T12:00:00Z', quantile: 0.005, quantile_label: 'below Q1', time_below_pct: 0.5,
+    };
+    expect(buildLiveStripHtml(live)).toContain('</b> is <em>below Q1</em>, cheaper than 99.5%');
+    expect(buildLiveStripHtml({ ...live, actual_price: 62_000, quantile: 0.014 })).toContain('</b> is at <em>Q1</em>');
   });
 
   it('words gaps without a double negative', () => {

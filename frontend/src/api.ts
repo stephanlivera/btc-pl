@@ -2,12 +2,23 @@ import {
   buildLogResiduals,
   computeParallelCurvesLocal,
   FLOOR_QUANTILE,
+  formatUtcDate,
+  positionLabel,
   sliceHistoricalPoints,
   type ModelCurveParams,
 } from './utils';
 import { state, GENESIS, MS_PER_DAY } from './state';
 
 // --- API Helpers ---
+
+/**
+ * Tag a model URL with the data and fit it belongs to. /health is never cached but the model
+ * endpoints are, so an untagged URL could show old figures under a new "Data through" date.
+ */
+export function versionedUrl(url: string): string {
+  if (!state.modelVersion) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}v=${encodeURIComponent(state.modelVersion)}`;
+}
 
 export async function fetchCurves(
   startDays: number,
@@ -19,7 +30,9 @@ export async function fetchCurves(
   const quantiles = requestedQuantiles ?? (state.showBands ? [0.25, 0.5, 0.75] : [0.5]);
   const qs = quantiles.map(q => `quantiles=${q}`).join('&');
   const parallelParam = parallel ? 'true' : 'false';
-  const url = `/api/curves?start_days=${startDays}&end_days=${endDays}&step=${step}&${qs}&parallel=${parallelParam}`;
+  const url = versionedUrl(
+    `/api/curves?start_days=${startDays}&end_days=${endDays}&step=${step}&${qs}&parallel=${parallelParam}`,
+  );
 
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Backend error: ${res.status}`);
@@ -34,7 +47,7 @@ export async function fetchHistorical(startDays: number, endDays: number, step =
 }
 
 export async function fetchCurrentPosition() {
-  const url = `/api/current`;
+  const url = versionedUrl('/api/current');
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Backend error: ${res.status}`);
   return res.json();
@@ -47,19 +60,19 @@ export async function fetchLivePosition() {
 }
 
 export async function fetchFloorSummary() {
-  const res = await fetch('/api/floor');
+  const res = await fetch(versionedUrl('/api/floor'));
   if (!res.ok) throw new Error(`Backend error: ${res.status}`);
   return res.json();
 }
 
 export async function fetchModelParameters() {
-  const res = await fetch('/api/parameters');
+  const res = await fetch(versionedUrl('/api/parameters'));
   if (!res.ok) throw new Error(`Backend error: ${res.status}`);
   return res.json();
 }
 
 export async function fetchModelStats() {
-  const res = await fetch('/api/stats');
+  const res = await fetch(versionedUrl('/api/stats'));
   if (!res.ok) throw new Error(`Backend error: ${res.status}`);
   return res.json();
 }
@@ -70,7 +83,9 @@ export async function fetchMonteCarloCalibration(opts?: {
 }) {
   const includeResiduals = opts?.includeResiduals ?? false;
   const includeHistory = opts?.includeHistory ?? false;
-  const url = `/api/monte-carlo/calibration?include_residuals=${includeResiduals}&include_history=${includeHistory}`;
+  const url = versionedUrl(
+    `/api/monte-carlo/calibration?include_residuals=${includeResiduals}&include_history=${includeHistory}`,
+  );
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Backend error: ${res.status}`);
   return res.json();
@@ -154,7 +169,11 @@ export function fetchFullHistoricalShared(): Promise<Array<{ x: number; y: numbe
   }
   if (!fullHistoricalPromise || fullHistoricalKey !== key) {
     fullHistoricalKey = key;
-    const url = `/api/historical?start_days=0&end_days=${state.currentLatestDays}&step=1&format=compact`;
+    // Drop the previous version now, or callers during this fetch would get it under the new key.
+    state.fullHistoricalPoints = [];
+    const url = versionedUrl(
+      `/api/historical?start_days=0&end_days=${state.currentLatestDays}&step=1&format=compact`,
+    );
     fullHistoricalPromise = fetch(url)
       .then(async (res) => {
         if (!res.ok) throw new Error(`Backend error: ${res.status}`);
@@ -169,7 +188,7 @@ export function fetchFullHistoricalShared(): Promise<Array<{ x: number; y: numbe
         } else {
           points = data?.points ?? [];
         }
-        state.fullHistoricalPoints = points;
+        if (fullHistoricalKey === key) state.fullHistoricalPoints = points;
         return points;
       })
       .catch((err) => {
@@ -257,7 +276,10 @@ export function cacheCurrentPosition(pos: Record<string, unknown> | null | undef
   const label =
     typeof pos.quantile_label === 'string' && pos.quantile_label
       ? pos.quantile_label
-      : `Q${Math.round(pos.quantile * 100)}`;
+      : positionLabel(
+          pos.quantile,
+          typeof pos.actual_price === 'number' && typeof pos.floor_q1 === 'number' && pos.actual_price < pos.floor_q1,
+        );
   state.currentPosition = {
     quantile: pos.quantile,
     quantile_label: label,
@@ -304,6 +326,7 @@ export async function fetchLatestDataDay(): Promise<number> {
       if (days > 0) {
         state.currentLatestDays = days;
         state.currentDataEndDate = data.data_end_date;
+        state.modelVersion = [data.data_end_date, data.last_fit_date].filter(Boolean).join('_');
         return days;
       }
     }
@@ -325,12 +348,12 @@ export function updateDataFreshnessDisplay() {
   const dateEl = document.getElementById('data-freshness-date');
   if (dateEl) {
     const date = new Date(state.currentDataEndDate + 'T00:00:00Z');
-    const formatted = date.toLocaleDateString('en-US', {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-    });
-    dateEl.textContent = formatted;
+    // Phones show just "Dec 29"; the rest stays available to screen readers.
+    dateEl.textContent = formatUtcDate(date, { month: 'short', day: 'numeric' });
+    const year = document.createElement('span');
+    year.className = 'freshness-long';
+    year.textContent = `, ${date.getUTCFullYear()}`;
+    dateEl.append(year);
 
     const pill = document.getElementById('data-freshness-pill');
     if (pill) {

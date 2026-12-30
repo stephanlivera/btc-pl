@@ -1,6 +1,6 @@
 import { getParallelCurvesLocalOrFetch } from './api';
 import { state } from './state';
-import { FLOOR_QUANTILE, formatPrice } from './utils';
+import { FLOOR_QUANTILE, formatPrice, formatUtcDate, positionLabel } from './utils';
 
 /**
  * Verdict block at the top of the page: one sentence, four figures and a position
@@ -36,18 +36,28 @@ const RAIL_QUANTILES = [FLOOR_QUANTILE, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99];
 
 const fullPrice = (value: number) => `$${Math.round(value).toLocaleString('en-US')}`;
 
-/** "Q3" for 0.0335; never Q0 or Q100, which read as impossible. */
-export function verdictQuantileLabel(quantile: number): string {
-  return `Q${Math.min(99, Math.max(1, Math.round(quantile * 100)))}`;
-}
-
-/** One-sentence answer to "where is Bitcoin against its trend today?". */
-export function buildVerdictHeadline(quantile: number, timeBelowPct: number): { label: string; rest: string } {
-  const label = verdictQuantileLabel(quantile);
-  if (quantile <= 0.5) {
-    return { label, rest: `, cheaper against its trend than on ${(100 - timeBelowPct).toFixed(1)}% of days.` };
+/**
+ * One-sentence answer to "where is Bitcoin against its trend today?", split around the
+ * highlighted part: "Bitcoin is at |Q3|, cheaper…" or "Bitcoin is |18.7% below| its Q1 floor, cheaper…".
+ */
+export function buildVerdictHeadline(
+  quantile: number,
+  timeBelowPct: number,
+  belowFloorPct: number | null = null,
+): { lead: string; label: string; rest: string } {
+  const comparison =
+    quantile <= 0.5
+      ? `, cheaper against its trend than on ${(100 - timeBelowPct).toFixed(1)}% of days.`
+      : `, richer against its trend than on ${timeBelowPct.toFixed(1)}% of days.`;
+  if (belowFloorPct != null) {
+    const gap = Math.abs(belowFloorPct).toFixed(1);
+    return {
+      lead: 'Bitcoin is ',
+      label: gap === '0.0' ? 'just below' : `${gap}% below`,
+      rest: ` its Q1 floor${comparison}`,
+    };
   }
-  return { label, rest: `, richer against its trend than on ${timeBelowPct.toFixed(1)}% of days.` };
+  return { lead: 'Bitcoin is at ', label: positionLabel(quantile, false), rest: comparison };
 }
 
 /** "Price is 6.2% above it" / "Price is 48% below it". */
@@ -128,15 +138,17 @@ export async function renderVerdict(pos: VerdictPosition, timeBelow: VerdictTime
   const headline = document.getElementById('verdict-headline');
   if (!headline || typeof pos.quantile !== 'number' || typeof pos.actual_price !== 'number') return;
 
-  const { label, rest } = buildVerdictHeadline(pos.quantile, timeBelow.time_below_pct);
-  headline.innerHTML = `Bitcoin is at <em>${label}</em>${rest}`;
+  const belowFloor = typeof pos.floor_q1 === 'number' && pos.actual_price < pos.floor_q1;
+  const { lead, label, rest } = buildVerdictHeadline(
+    pos.quantile,
+    timeBelow.time_below_pct,
+    belowFloor ? (pos.actual_price / pos.floor_q1! - 1) * 100 : null,
+  );
+  headline.innerHTML = `${lead}<em>${label}</em>${rest}`;
 
   setText('verdict-price', fullPrice(pos.actual_price));
   if (pos.date) {
-    const date = new Date(pos.date + 'T00:00:00Z').toLocaleDateString('en-US', {
-      year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC',
-    });
-    setText('verdict-price-sub', `Close on ${date}`);
+    setText('verdict-price-sub', `Close on ${formatUtcDate(new Date(pos.date + 'T00:00:00Z'))}`);
   }
   if (typeof pos.model_q50 === 'number') {
     setText('verdict-trend', fullPrice(pos.model_q50));
@@ -170,7 +182,7 @@ export async function renderVerdict(pos: VerdictPosition, timeBelow: VerdictTime
       rail.innerHTML = html;
       rail.setAttribute(
         'aria-label',
-        `Today's close of ${formatPrice(pos.actual_price)} is at ${label} on a scale from the Q1 floor to Q99`,
+        `Today's close of ${formatPrice(pos.actual_price)} is ${belowFloor ? 'below the Q1 floor' : `at ${label}`} on a scale from the Q1 floor to Q99`,
       );
       document.getElementById('verdict-rail-block')?.classList.remove('hidden');
     }

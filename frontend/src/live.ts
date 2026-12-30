@@ -1,6 +1,7 @@
 import { fetchLivePosition } from './api';
 import { state, type LivePosition } from './state';
-import { rerenderRail, verdictQuantileLabel } from './verdict';
+import { positionLabel } from './utils';
+import { rerenderRail } from './verdict';
 
 /**
  * Intraday price polling. The backend caches the upstream quote (default 5 min), so
@@ -21,13 +22,14 @@ export function buildLiveStripHtml(live: LivePosition): string {
   const time = Number.isNaN(t.getTime())
     ? ''
     : t.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC';
-  const label = verdictQuantileLabel(live.quantile);
+  const belowFloor = live.actual_price < live.floor_q1;
+  const label = positionLabel(live.quantile, belowFloor);
   const rank = live.quantile <= 0.5
     ? `cheaper than ${(100 - live.time_below_pct).toFixed(1)}% of daily closes`
     : `richer than ${live.time_below_pct.toFixed(1)}% of daily closes`;
   return (
     `<span class="verdict-live-tag"><i></i>Live${time ? ` · ${time}` : ''}</span>` +
-    `<span class="verdict-live-main"><b>${fullPrice(live.actual_price)}</b> is at <em>${label}</em>, ${rank}</span>` +
+    `<span class="verdict-live-main"><b>${fullPrice(live.actual_price)}</b> is ${belowFloor ? '' : 'at '}<em>${label}</em>, ${rank}</span>` +
     `<span class="verdict-live-sub">${gap(live.floor_gap_pct, 'floor')} · ${gap(live.deviation_pct, 'trend')} · intraday, not a close</span>`
   );
 }

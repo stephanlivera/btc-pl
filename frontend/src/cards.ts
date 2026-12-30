@@ -3,6 +3,7 @@ import {
   daysToDate,
   dateToDays,
   formatPrice,
+  formatUtcDate,
   getNextTenYearEnds,
   getProjectionsColumns,
   findClosestCurvePoint,
@@ -35,6 +36,7 @@ import {
   falsifiabilityStatusClass,
   falsifiabilityStatusLabel,
   buildFalsifiabilityHeadline,
+  buildFloorYearsNote,
   type Q50ModelParams,
   type ExpandingFitPoint,
   type FitStrengthR2Bucket,
@@ -51,8 +53,9 @@ import {
   fetchFloorSummary,
   getHistoricalRangeShared,
   cacheCurrentPosition,
+  versionedUrl,
 } from './api';
-import { skeletonTableRows, setChartLoading } from './ui';
+import { skeletonTableRows, setChartError, setChartLoading } from './ui';
 import { renderVerdict } from './verdict';
 import { chartAnimationDuration } from './motion';
 import { terminal as T, terminalUi as tu, terminalChartBackgroundPlugin } from './theme';
@@ -70,7 +73,7 @@ export async function loadTimeBelowQuantileCard() {
   } catch (err) {
     console.error('Failed to load verdict / time-below quantile stats', err);
     const headline = document.getElementById('verdict-headline');
-    if (headline) headline.textContent = 'Today\'s position is unavailable — is the backend running?';
+    if (headline) headline.textContent = 'Today\'s position is unavailable right now.';
   }
 }
 
@@ -255,11 +258,7 @@ export async function loadBitcoinStatsCard() {
     }
 
     const fmtRet = (r: number | null) => formatReturnPct(r);
-    const athDate = daysToDate(stats.ath.athDay).toLocaleDateString('en-US', {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-    });
+    const athDate = formatUtcDate(daysToDate(stats.ath.athDay));
     const dmaVs = ((stats.currentPrice / stats.dma200 - 1) * 100);
     const ytdYear = asOfDate ? asOfDate.slice(0, 4) : 'YTD';
     const nextHalving =
@@ -324,7 +323,7 @@ export async function loadBitcoinCAGRCard() {
     let rowsHtml = '';
     for (const r of cagrData.results) {
       const startDateStr = r.startDay != null
-        ? daysToDate(r.startDay).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
+        ? formatUtcDate(daysToDate(r.startDay))
         : '—';
       const cagrStr = fmtCAGR(r.cagr);
       const startPriceStr = r.startPrice != null ? fmtPrice(r.startPrice) : '—';
@@ -340,14 +339,14 @@ export async function loadBitcoinCAGRCard() {
     tableBody.innerHTML = rowsHtml;
   } catch (err) {
     console.error('Failed to load bitcoin CAGR', err);
-    tableBody.innerHTML = `<tr><td colspan="4" class="px-4 py-3 terminal-text-error">Failed to load CAGR (backend /historical?)</td></tr>`;
+    tableBody.innerHTML = `<tr><td colspan="4" class="px-4 py-3 terminal-text-error">Failed to load CAGR</td></tr>`;
   }
 }
 
 // --- Asset Correlations card (rolling return correlations) ---
 
 export async function fetchCorrelations(window = state.corrWindow, step = 7) {
-  const url = `/api/correlations?window=${window}&step=${step}`;
+  const url = versionedUrl(`/api/correlations?window=${window}&step=${step}`);
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Backend error: ${res.status}`);
   return res.json();
@@ -471,11 +470,7 @@ function renderAssetCorrelationsChart(data: any) {
               if (!items.length) return '';
               const x = items[0].parsed.x ?? items[0].raw?.x;
               if (x == null) return '';
-              return daysToDate(x).toLocaleDateString('en-US', {
-                year: 'numeric',
-                month: 'short',
-                day: 'numeric',
-              });
+              return formatUtcDate(daysToDate(x));
             },
             label: (item: any) => {
               if (item.dataset.label?.startsWith('0 (')) return '';
@@ -529,6 +524,7 @@ export function setupCorrWindowControls(onChange: () => void) {
         ? tu.segActive
         : tu.segIdle
     }`;
+    btn.setAttribute('aria-pressed', String(active));
     btn.textContent = correlationWindowLabel(w);
     btn.addEventListener('click', () => {
       if (state.corrWindow === w) return;
@@ -537,9 +533,11 @@ export function setupCorrWindowControls(onChange: () => void) {
       container.querySelectorAll('button').forEach(b => {
         b.classList.remove(tu.segActive);
         b.classList.add(tu.segIdle);
+        b.setAttribute('aria-pressed', 'false');
       });
       btn.classList.remove(tu.segIdle);
       btn.classList.add(tu.segActive);
+      btn.setAttribute('aria-pressed', 'true');
       onChange();
     });
     container.appendChild(btn);
@@ -566,6 +564,7 @@ export function setupCorrRangeControls(onChange: () => void) {
         ? tu.segActive
         : tu.segIdle
     }`;
+    btn.setAttribute('aria-pressed', String(active));
     btn.textContent = label;
     btn.addEventListener('click', () => {
       if (state.corrRange === key) return;
@@ -573,9 +572,11 @@ export function setupCorrRangeControls(onChange: () => void) {
       container.querySelectorAll('button').forEach(b => {
         b.classList.remove(tu.segActive);
         b.classList.add(tu.segIdle);
+        b.setAttribute('aria-pressed', 'false');
       });
       btn.classList.remove(tu.segIdle);
       btn.classList.add(tu.segActive);
+      btn.setAttribute('aria-pressed', 'true');
       onChange();
     });
     container.appendChild(btn);
@@ -600,43 +601,35 @@ export async function loadAssetCorrelationsCard() {
   };
 
   const refreshChart = async () => {
-    const hasCached = corrCacheByWindow.has(state.corrWindow);
-    if (!hasCached) setChartLoading('corr-chart-loading', true, 'Updating correlations…');
+    // The visitor may pick another window while this one loads; only the selected one is drawn.
+    const requested = state.corrWindow;
+    if (!corrCacheByWindow.has(requested)) {
+      setChartLoading('corr-chart-loading', true, 'Loading rolling correlations…');
+    }
     try {
-      state.corrDataCache = await loadWindowData(state.corrWindow);
-      populateAssetCorrelationsTable(state.corrDataCache);
-      if (dateEl && state.corrDataCache.meta?.data_end_date) {
-        dateEl.textContent = `(through ${state.corrDataCache.meta.data_end_date})`;
+      const data = await loadWindowData(requested);
+      if (requested !== state.corrWindow) return;
+      state.corrDataCache = data;
+      populateAssetCorrelationsTable(data);
+      if (dateEl && data.meta?.data_end_date) {
+        dateEl.textContent = `(through ${data.meta.data_end_date})`;
       }
-      renderAssetCorrelationsChart(state.corrDataCache);
-    } catch (err) {
-      console.error('Failed to refresh correlations chart', err);
-    } finally {
+      renderAssetCorrelationsChart(data);
       setChartLoading('corr-chart-loading', false);
+    } catch (err) {
+      console.error('Failed to load correlations', err);
+      if (requested !== state.corrWindow) return;
+      setChartError('corr-chart-loading', 'Could not load this window. Pick another one or refresh the page.');
+      // The table covers every window at once, so rows that already loaded are still right.
+      if (corrCacheByWindow.size === 0) {
+        tableBody.innerHTML = `<tr><td colspan="5" class="px-4 py-3 terminal-text-error">Correlations could not be loaded. Please refresh the page to try again.</td></tr>`;
+      }
     }
   };
 
-  setupCorrWindowControls(() => refreshChart());
+  setupCorrWindowControls(() => void refreshChart());
   setupCorrRangeControls(() => renderAssetCorrelationsChart(state.corrDataCache));
-
-  setChartLoading('corr-chart-loading', true);
-  try {
-    state.corrDataCache = await loadWindowData(state.corrWindow);
-    populateAssetCorrelationsTable(state.corrDataCache);
-    if (dateEl && state.corrDataCache.meta?.data_end_date) {
-      dateEl.textContent = `(through ${state.corrDataCache.meta.data_end_date})`;
-    }
-    try {
-      renderAssetCorrelationsChart(state.corrDataCache);
-    } catch (chartErr) {
-      console.error('Failed to render correlations chart', chartErr);
-    }
-  } catch (err) {
-    console.error('Failed to load asset correlations card', err);
-    tableBody.innerHTML = `<tr><td colspan="5" class="px-4 py-3 terminal-text-error">Failed to load correlation data. Check that the backend is running.</td></tr>`;
-  } finally {
-    setChartLoading('corr-chart-loading', false);
-  }
+  await refreshChart();
 }
 
 // --- Mayer Multiple History card (chart + current indicator) ---
@@ -932,7 +925,7 @@ export async function loadFitStrengthCard() {
     populateFitStrengthHeadlineStats(null, null, null);
     const desc = document.getElementById('fit-strength-desc');
     if (desc) {
-      desc.textContent = 'Failed to load fit diagnostics (is the backend running?).';
+      desc.textContent = 'Fit diagnostics could not be loaded. Please refresh the page to try again.';
     }
   } finally {
     setChartLoading('fit-strength-beta-loading', false);
@@ -1015,7 +1008,8 @@ function renderFalsifiabilityDetails(tests: FalsifiabilityTest[]) {
           | undefined;
         const covStr =
           cov && typeof cov.q25_q75_pct === 'number' && typeof cov.q10_q90_pct === 'number'
-            ? ` · 1y OOS band coverage: Q25–Q75 ${cov.q25_q75_pct.toFixed(1)}%, Q10–Q90 ${cov.q10_q90_pct.toFixed(1)}%`
+            ? ` · 1y OOS band coverage (nominal): Q25–Q75 ${cov.q25_q75_pct.toFixed(1)}% (50%), Q10–Q90 ${cov.q10_q90_pct.toFixed(1)}% (80%)` +
+              (typeof cov.below_q1_pct === 'number' ? `, below Q1 ${cov.below_q1_pct.toFixed(1)}% (1%)` : '')
             : '';
         extra = `<div class="mt-1 font-mono text-xs terminal-text-muted">Trailing 2y median OOS error: ${typeof med2y === 'number' ? `${med2y >= 0 ? '+' : ''}${med2y.toFixed(3)} dex` : '—'} · full OOS RMSE: ${typeof rmse === 'number' ? `${rmse.toFixed(3)} dex` : '—'} · ${samples ?? 0} walk-forward steps${covStr}</div>`;
       } else if (t.id === 'F7' && t.detail) {
@@ -1049,7 +1043,7 @@ function populateFalsifiabilityHeadline(summary: FalsifiabilitySummary | null) {
   if (!summary) {
     headline.className =
       'mb-4 px-3 py-2.5 rounded-md border border-[var(--tb-border-muted)] bg-[var(--tb-card-inset)] text-sm font-medium terminal-text-error';
-    headline.textContent = 'Failed to load falsifiability suite (is the backend running?).';
+    headline.textContent = 'The falsifiability checks could not be loaded. Please refresh the page to try again.';
     return;
   }
 
@@ -1105,12 +1099,7 @@ export async function loadFalsifiabilityCard() {
 type FloorPoint = { date: string; days: number; close: number; floor: number; gap_pct: number; era?: string };
 
 function formatFloorDate(dateStr: string): string {
-  return new Date(dateStr + 'T00:00:00Z').toLocaleDateString('en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    timeZone: 'UTC',
-  });
+  return formatUtcDate(new Date(dateStr + 'T00:00:00Z'));
 }
 
 function formatGapPct(gapPct: number): string {
@@ -1228,12 +1217,7 @@ function renderFloorRatioChart(series: Array<{ x: number; y: number }>) {
           callbacks: {
             title: (items: any[]) =>
               items.length
-                ? daysToDate(items[0].raw.x).toLocaleDateString('en-US', {
-                    year: 'numeric',
-                    month: 'short',
-                    day: 'numeric',
-                    timeZone: 'UTC',
-                  })
+                ? formatUtcDate(daysToDate(items[0].raw.x))
                 : '',
             label: (item: any) => {
               const ratio = item.raw.y as number;
@@ -1281,6 +1265,9 @@ export async function loadFloorCard() {
       lede.textContent += ` ${streak}${previous}.`;
     }
 
+    const yearsNote = document.getElementById('floor-years-note');
+    if (yearsNote) yearsNote.textContent = buildFloorYearsNote(all.closes_below_by_year);
+
     facts.innerHTML = [
       floorFact(`${all.closes_below} of ${all.total_days.toLocaleString()}`, 'closes below the floor, all history'),
       since ? floorFact(String(since.closes_below), `closes below it since ${sinceYear}`) : '',
@@ -1312,6 +1299,6 @@ export async function loadFloorCard() {
     lede.textContent = '';
     facts.innerHTML = `<div class="terminal-text-error text-sm">Failed to load floor statistics</div>`;
     table.innerHTML = '';
-    setChartLoading('floor-chart-loading', true, 'Failed to load — try refreshing');
+    setChartError('floor-chart-loading', 'Failed to load. Please refresh the page to try again.');
   }
 }

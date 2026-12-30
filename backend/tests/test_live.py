@@ -1,6 +1,7 @@
 """Tests for the intraday live-price position (GET /live) and its server-side cache."""
 
 import datetime as dt
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -88,6 +89,46 @@ def test_cache_serves_stale_then_gives_up():
     assert cache.get() is None
 
 
+def test_slow_provider_does_not_block_other_callers():
+    """While one thread refreshes, everyone else gets the last quote immediately."""
+    started, release = threading.Event(), threading.Event()
+    prices = iter([65000.0, 66000.0])
+
+    def src(_session):
+        price = next(prices)
+        if price > 65000.0:
+            started.set()
+            assert release.wait(10)
+        return price, "coingecko"
+
+    clock = _Clock()
+    cache = LivePriceCache(ttl_seconds=300, sources=[src], clock=clock)
+    first = cache.get()
+    clock.t += 301
+    refresher = threading.Thread(target=cache.get)
+    refresher.start()
+    try:
+        assert started.wait(10)
+        assert cache.get() is first  # would deadlock until release if the lock were shared
+    finally:
+        release.set()
+        refresher.join(10)
+    assert cache.get().price == 66000.0
+
+
+def test_implausible_quote_falls_through_to_the_next_source():
+    sources = [lambda _s: (6.5, "coingecko"), lambda _s: (65000.0, "coinbase")]
+    cache = LivePriceCache(ttl_seconds=300, sources=sources, clock=_Clock(), is_plausible=lambda p: p > 1000)
+    assert cache.get().source == "coinbase"
+
+
+def test_plausibility_bounds_follow_the_last_close():
+    close = main.model.get_current_position()["actual_price"]
+    assert main._live_price_is_plausible(close * 0.5) and main._live_price_is_plausible(close * 2)
+    assert not main._live_price_is_plausible(close / 100)
+    assert not main._live_price_is_plausible(close * 100)
+
+
 def test_live_endpoint(monkeypatch):
     quote = LiveQuote(66000.0, "coingecko", dt.datetime.now(dt.timezone.utc))
     monkeypatch.setattr(main.live_prices, "get", lambda: quote)
@@ -97,7 +138,7 @@ def test_live_endpoint(monkeypatch):
     assert data["meta"]["source"] == "coingecko"
     pos = data["position"]
     assert pos["actual_price"] == 66000.0
-    assert 0.0 <= pos["quantile"] <= 1.0 and pos["quantile_label"].startswith("Q")
+    assert 0.0 <= pos["quantile"] <= 1.0 and pos["quantile_label"].startswith(("Q", "below Q1"))
 
 
 def test_live_endpoint_503_when_no_price(monkeypatch):

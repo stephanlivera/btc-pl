@@ -4,10 +4,28 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Bitcoin Power Law &amp; Stats Dashboard</title>
+  <meta name="description" content="Where Bitcoin trades today against its long-run power-law trend, with historical bands, the Q1 floor, fit diagnostics and simulations. Updated daily.">
+  <link rel="canonical" href="https://powerlaw.satslab.cc/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Bitcoin Power Law">
+  <meta property="og:title" content="Bitcoin Power Law &amp; Stats Dashboard">
+  <meta property="og:description" content="Where Bitcoin trades today against its long-run power-law trend, with historical bands, the Q1 floor, fit diagnostics and simulations. Updated daily.">
+  <meta property="og:url" content="https://powerlaw.satslab.cc/">
+  <meta property="og:image" content="https://powerlaw.satslab.cc/images/social-preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Bitcoin's long-run daily price on a log scale, with its power-law trend, historical bands and Q1 floor">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+  <noscript>
+    <style>
+      .terminal-reveal-stagger-1, .terminal-reveal-stagger-2, .terminal-reveal-stagger-3, .terminal-reveal-in-view { opacity: 1 !important; transform: none !important; }
+      #app-loading-banner, .chart-loading-overlay, #verdict-headline, #verdict-rail-block { display: none !important; }
+    </style>
+  </noscript>
 </head>
 <body class="terminal-bloomberg">
   <div class="terminal-shell max-w-[1100px] mx-auto px-4 sm:px-6 py-6 sm:py-10">
@@ -17,8 +35,13 @@
       <div>
         <p id="app-loading-message" class="app-loading-message">Connecting to analysis server…</p>
         <p id="app-loading-hint" class="app-loading-hint hidden">The analysis server may be waking from sleep. First load can take up to a minute.</p>
+        <button id="app-retry-btn" type="button" class="app-retry-btn hidden">Retry</button>
       </div>
     </div>
+
+    <noscript>
+      <p class="noscript-note">The prices, charts and tables on this page are calculated live and need JavaScript.</p>
+    </noscript>
 
     <!-- Header -->
     <header class="terminal-header terminal-reveal-stagger-1 mb-6">
@@ -36,13 +59,14 @@
           <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5 terminal-text-positive" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
           </svg>
-          <span>Data through <span class="font-medium text-[var(--tb-text-muted)]" id="data-freshness-date">—</span></span>
+          <span><span class="freshness-long">Data through </span><span class="font-medium text-[var(--tb-text-muted)]" id="data-freshness-date">—</span></span>
         </div>
       </div>
 
       </div>
     </header>
 
+    <main>
     <!-- Verdict: the answer before any chart -->
     <section id="section-verdict" class="verdict terminal-reveal-stagger-2" aria-label="Where Bitcoin sits today">
       <h2 id="verdict-headline" class="verdict-headline">Loading today's position…</h2>
@@ -68,7 +92,7 @@
           <div id="verdict-time-below-sub" class="verdict-fig-sub">&nbsp;</div>
         </div>
       </div>
-      <div id="verdict-live" class="verdict-live hidden" aria-live="polite"></div>
+      <div id="verdict-live" class="verdict-live hidden"></div>
       <div id="verdict-rail-block" class="rail-block hidden">
         <div class="rail-head"><span>Cheap against trend</span><span>Rich against trend</span></div>
         <div id="verdict-rail" class="rail" role="img"></div>
@@ -80,7 +104,7 @@
     <div id="main-chart-card" class="terminal-card terminal-card-hero terminal-card-accent-hero terminal-reveal-stagger-3 p-4 sm:p-6">
       <div class="mb-4 flex flex-wrap items-start justify-between gap-x-6 gap-y-3 px-1">
         <div class="min-w-[16rem] flex-1 max-w-md">
-          <div class="terminal-card-title">Power-law corridor</div>
+          <h2 class="terminal-card-title">Power-law corridor</h2>
           <p class="terminal-card-desc mt-1">Trend, historical bands and the Q1 floor. Not forecasts.</p>
         </div>
 
@@ -89,14 +113,15 @@
           <!-- Time Range -->
           <div class="terminal-control-group">
             <span class="terminal-control-label">RANGE</span>
-            <button data-range="all" class="range-btn terminal-seg-btn">All</button>
-            <button data-range="5y" class="range-btn terminal-seg-btn terminal-seg-active">5y</button>
-            <button data-range="3y" class="range-btn terminal-seg-btn">3y</button>
-            <button data-range="1y" class="range-btn terminal-seg-btn">1y</button>
+            <button data-range="all" aria-pressed="false" class="range-btn terminal-seg-btn">All</button>
+            <button data-range="5y" aria-pressed="true" class="range-btn terminal-seg-btn terminal-seg-active">5y</button>
+            <button data-range="3y" aria-pressed="false" class="range-btn terminal-seg-btn">3y</button>
+            <button data-range="1y" aria-pressed="false" class="range-btn terminal-seg-btn">1y</button>
           </div>
 
           <!-- Inner Bands Toggle (Q25–Q75) -->
           <button id="bands-toggle"
+                  aria-pressed="true"
                   class="terminal-toggle-btn terminal-toggle-on">
             <span>Show Q25–Q75</span>
             <div id="bands-indicator" class="w-2 h-2 rounded-full terminal-indicator-on"></div>
@@ -104,6 +129,7 @@
 
           <!-- Outer Bands Toggle (Q10–Q90) -->
           <button id="outer-bands-toggle"
+                  aria-pressed="true"
                   class="terminal-toggle-btn terminal-toggle-on">
             <span>Show Q10–Q90</span>
             <div id="outer-bands-indicator" class="w-2 h-2 rounded-full terminal-indicator-on"></div>
@@ -165,7 +191,7 @@
           <div class="loading-spinner" aria-hidden="true"></div>
           <p class="chart-loading-message">Loading power law chart and price data…</p>
         </div>
-        <canvas id="chart"></canvas>
+        <canvas id="chart" role="img" aria-label="Bitcoin daily price on a log scale with the Q50 trend, the Q10–Q90 and Q25–Q75 bands and the Q1 floor. Today's figures are in the summary above and projected prices are in the year-end table below."></canvas>
       </div>
 
     </div>
@@ -173,7 +199,7 @@
     <!-- Q1 floor -->
     <div class="mt-6 terminal-card terminal-reveal-in-view p-5" id="floor-card">
       <div class="terminal-card-title mb-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-        <span>Has the Q1 line worked as a floor?</span>
+        <h2>Has the Q1 line worked as a floor?</h2>
         <span class="terminal-card-subtitle font-normal">1st-percentile line, parallel to trend</span>
       </div>
       <p id="floor-lede" class="terminal-card-desc mb-4 max-w-3xl"></p>
@@ -185,12 +211,11 @@
               <div class="loading-spinner loading-spinner-sm" aria-hidden="true"></div>
               <p class="chart-loading-message">Loading floor history…</p>
             </div>
-            <canvas id="floor-ratio-chart" aria-label="Price as a multiple of the Q1 floor over time"></canvas>
+            <canvas id="floor-ratio-chart" role="img" aria-label="Price as a multiple of the Q1 floor over time"></canvas>
           </div>
           <p class="terminal-footnote mt-2">Price divided by the Q1 floor on each day, log scale. At 1× the close is on the floor.</p>
           <p class="floor-note mt-4">
-            <strong>Read it with care.</strong> Most closes under the line came in August to October 2010, when Bitcoin traded near $0.06 on thin early exchanges.
-            The line is fitted to the same history it is judged against, so about 1% of closes sit below it by construction.
+            <strong>Read it with care.</strong> <span id="floor-years-note"></span>The line is fitted to the same history it is judged against, so about 1% of closes sit below it by construction.
             It describes where lows have been and does not guarantee where they will be. Unlike the other bands, it is not compressed in the projection.
           </p>
         </div>
@@ -217,7 +242,7 @@
     <!-- Year End Projections Table -->
     <div class="mt-6 terminal-card terminal-card-accent-model terminal-reveal-in-view p-5">
       <div class="terminal-card-title mb-3 flex items-center justify-between">
-        <span>Year-end prices</span>
+        <h2>Year-end prices</h2>
         <span class="terminal-card-subtitle font-normal">Same curves as the chart</span>
       </div>
 
@@ -241,11 +266,11 @@
     </section>
 
     <section id="section-today" class="page-section">
-    <div class="page-section-label">Today</div>
+    <h2 class="page-section-label">Today</h2>
 
     <!-- Bitcoin Stats at a Glance -->
     <div class="terminal-card terminal-card-accent-live terminal-reveal-in-view p-5">
-      <div class="terminal-card-title mb-3">At a glance</div>
+      <h3 class="terminal-card-title mb-3">At a glance</h3>
       <div id="bitcoin-stats-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-2">
         <div class="terminal-stat-box px-3 py-2 col-span-2 sm:col-span-3">
           <span class="inline-flex items-center gap-2 terminal-text-muted text-sm">
@@ -262,7 +287,7 @@
     <!-- Bitcoin Historical CAGR -->
     <div class="mt-6 terminal-card terminal-card-accent-live terminal-reveal-in-view p-5">
       <div class="terminal-card-title mb-3 flex items-center justify-between">
-        <span>Historical CAGR</span>
+        <h3>Historical CAGR</h3>
         <span class="terminal-card-subtitle font-normal">Annualized returns to the latest close</span>
       </div>
 
@@ -298,12 +323,12 @@
     </section>
 
     <section id="section-more" class="page-section">
-    <div class="page-section-label">More analysis</div>
+    <h2 class="page-section-label">More analysis</h2>
 
     <!-- Bitcoin vs Major Asset Classes — Rolling Correlations -->
     <div class="mt-6 terminal-card terminal-card-accent-secondary terminal-reveal-in-view p-5" id="asset-correlations-card">
       <div class="terminal-card-title mb-2 flex items-center justify-between">
-        <span>vs other assets</span>
+        <h3>vs other assets</h3>
         <span class="terminal-card-subtitle font-normal">Rolling daily return correlation</span>
       </div>
 
@@ -321,7 +346,7 @@
           <div class="loading-spinner loading-spinner-sm" aria-hidden="true"></div>
           <p class="chart-loading-message">Loading rolling correlations…</p>
         </div>
-        <canvas id="asset-correlations-chart"></canvas>
+        <canvas id="asset-correlations-chart" role="img" aria-label="Rolling correlation of Bitcoin daily returns with stocks, gold, bonds and US real estate. Current values are in the table below."></canvas>
       </div>
 
       <div class="terminal-table-scroll overflow-x-auto">
@@ -353,7 +378,7 @@
     <!-- Strengthening Power Law — expanding-window fit quality -->
     <div class="mt-6 terminal-card terminal-card-accent-secondary terminal-reveal-in-view p-5" id="fit-strength-card">
       <div class="terminal-card-title mb-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-        <span>Fit over time</span>
+        <h3>Fit over time</h3>
         <span class="terminal-card-subtitle font-normal">Expanding-window OLS on log-log data</span>
       </div>
 
@@ -388,7 +413,7 @@
           <div class="loading-spinner loading-spinner-sm" aria-hidden="true"></div>
           <p class="chart-loading-message">Loading scale coefficient history…</p>
         </div>
-        <canvas id="fit-strength-beta-chart"></canvas>
+        <canvas id="fit-strength-beta-chart" role="img" aria-label="Power-law slope β as more price history is added. The current value is shown above."></canvas>
       </div>
 
       <div class="chart-container p-3 mb-3" style="height: 220px;">
@@ -396,7 +421,7 @@
           <div class="loading-spinner loading-spinner-sm" aria-hidden="true"></div>
           <p class="chart-loading-message">Loading R² history…</p>
         </div>
-        <canvas id="fit-strength-r2-chart"></canvas>
+        <canvas id="fit-strength-r2-chart" role="img" aria-label="R² of the power-law fit as more price history is added. The current value is shown above."></canvas>
       </div>
 
       <div id="fit-strength-legend" class="flex flex-wrap items-center gap-3 mb-3 text-xs terminal-text-muted">
@@ -408,7 +433,7 @@
 
       <div class="mt-4 pt-3 border-t border-[var(--tb-border-muted)]">
         <div class="flex flex-wrap items-baseline justify-between gap-2 mb-2">
-          <span class="text-xs font-semibold uppercase tracking-wide text-[var(--tb-text)]">Start-date sensitivity (Q50)</span>
+          <h4 class="text-xs font-semibold uppercase tracking-wide text-[var(--tb-text)]">Start-date sensitivity (Q50)</h4>
           <span class="text-[11px] terminal-text-muted">How early-era leverage shifts β and long-horizon projections</span>
         </div>
         <div class="terminal-table-scroll overflow-x-auto">
@@ -437,7 +462,7 @@
     <!-- Santostasi Section 10 — Falsifiability of the Power Law -->
     <div class="mt-6 terminal-card terminal-card-accent-secondary terminal-reveal-in-view p-5" id="falsifiability-card">
       <div class="terminal-card-title mb-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-        <span>Is the fit still holding?</span>
+        <h3>Is the fit still holding?</h3>
         <span class="terminal-card-subtitle font-normal">Santostasi §10 (F1–F5) + reactive OOS &amp; floor checks (F6–F7)</span>
       </div>
 
@@ -494,11 +519,11 @@
     </section>
 
     <section id="section-futures" class="page-section">
-    <div class="page-section-label">Futures</div>
+    <h2 class="page-section-label">Futures</h2>
 
     <div class="terminal-card terminal-card-accent-model terminal-reveal-in-view p-5" id="monte-carlo-card">
       <div class="terminal-card-title mb-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-        <span>Power Law Monte Carlo Futures</span>
+        <h3>Power Law Monte Carlo Futures</h3>
         <span class="terminal-card-subtitle font-normal">OU residuals around Q50 <span id="mc-through"></span></span>
       </div>
 
@@ -592,7 +617,7 @@
           <div class="loading-spinner loading-spinner-sm" aria-hidden="true"></div>
           <p class="chart-loading-message">Loading residual calibration…</p>
         </div>
-        <canvas id="mc-futures-chart"></canvas>
+        <canvas id="mc-futures-chart" role="img" aria-label="Simulated Bitcoin price paths with their 10–90% and 25–75% ranges and the Q50 trend. Results at the horizon are listed below."></canvas>
       </div>
 
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2 text-sm">
@@ -625,11 +650,11 @@
     </section>
 
     <section id="section-methodology" class="page-section">
-    <div class="page-section-label">Methodology</div>
+    <h2 class="page-section-label">Methodology</h2>
 
     <div class="terminal-card terminal-card-accent-secondary terminal-reveal-in-view p-5" id="methodology-card">
       <div class="terminal-card-title mb-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-        <span>How the model works</span>
+        <h3>How the model works</h3>
         <span class="terminal-card-subtitle font-normal">Power-law quantile regression + asymmetric dispersion</span>
       </div>
 
@@ -716,7 +741,9 @@
     </div>
     </section>
 
-    <div class="mt-8 terminal-footer pt-6 pb-2">
+    </main>
+
+    <footer class="mt-8 terminal-footer pt-6 pb-2">
       <p class="terminal-disclaimer text-center leading-relaxed max-w-2xl mx-auto px-4">
         <strong>Disclaimer:</strong>
         This site is for informational and analysis purposes only. Nothing here constitutes financial,
@@ -727,7 +754,7 @@
       <p class="mt-3 text-center terminal-footnote">
         Bitcoin power law and regression analysis
       </p>
-    </div>
+    </footer>
   </div>
 
   <script type="module" src="/src/main.ts"></script>

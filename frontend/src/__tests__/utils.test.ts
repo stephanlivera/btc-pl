@@ -157,7 +157,7 @@ describe('bitcoin glance stats', () => {
     const info = computeHalvingCycleInfo('2026-07-04');
     expect(info).not.toBeNull();
     expect(info!.halvingNumber).toBe(4);
-    expect(info!.lastHalvingDate).toBe('2024-04-19');
+    expect(info!.lastHalvingDate).toBe('2024-04-20');
     expect(info!.daysSinceHalving).toBeGreaterThan(400);
     expect(info!.daysUntilNextHalving).toBeGreaterThan(500);
   });
@@ -239,6 +239,14 @@ describe('getTimeTickValues', () => {
   it('returns more frequent ticks for 1y view', () => {
     const ticks = getTimeTickValues(6100, 6500); // ~1 year span
     expect(ticks.length).toBeGreaterThan(4);
+  });
+
+  it('labels the 1y view through to the end of its projection', () => {
+    const start = dateToDays('2025-12-29');
+    const end = dateToDays('2027-12-29');
+    const ticks = getTimeTickValues(start, end);
+    expect(ticks[ticks.length - 1]).toBe(dateToDays('2027-11-01'));
+    expect(ticks.length).toBe(12);
   });
 
   it('uses log-spaced ticks for the All view so recent years do not crowd', () => {

@@ -21,6 +21,17 @@ export function daysToDate(days: number): Date {
   return new Date(GENESIS.getTime() + days * MS_PER_DAY);
 }
 
+/**
+ * Format a date in UTC. Every date on the site is a UTC daily close, so without an explicit
+ * time zone visitors west of UTC would see the previous day.
+ */
+export function formatUtcDate(
+  date: Date,
+  options: Intl.DateTimeFormatOptions = { year: 'numeric', month: 'short', day: 'numeric' },
+): string {
+  return date.toLocaleDateString('en-US', { ...options, timeZone: 'UTC' });
+}
+
 /** Convert YYYY-MM-DD to days since the Bitcoin genesis block. */
 export function dateToDays(dateStr: string): number {
   const d = new Date(dateStr + 'T00:00:00Z');
@@ -38,6 +49,16 @@ export function formatPrice(price: number): string {
 
 export function quantileLabel(q: number): string {
   return `Q${Math.round(q * 100)}`;
+}
+
+/**
+ * Display label for a price's empirical rank (mirrors position_label() in backend/quantile_model.py).
+ * A price under the Q1 floor is "below Q1"; everything else is clamped to Q1–Q99, because
+ * Q0 and Q100 read as impossible.
+ */
+export function positionLabel(quantile: number, belowFloor: boolean): string {
+  if (belowFloor) return 'below Q1';
+  return `Q${Math.min(99, Math.max(1, Math.round(quantile * 100)))}`;
 }
 
 export interface TimeBelowQuantileInput {
@@ -272,7 +293,7 @@ export function getTimeTickValues(startDays: number, endDays: number): number[] 
     const alignedMonth = Math.floor(startMonth / 2) * 2;
     current.setUTCMonth(alignedMonth);
 
-    const maxTicks = 10;
+    const maxTicks = 13; // the widest span here (2.2 years) needs up to 13 bi-monthly ticks
     let count = 0;
 
     while (current.getTime() <= daysToDate(endDays).getTime() && count < maxTicks) {
@@ -487,7 +508,7 @@ export const BITCOIN_HALVING_DATES = [
   '2012-11-28',
   '2016-07-09',
   '2020-05-11',
-  '2024-04-19',
+  '2024-04-20',
 ] as const;
 
 export const ESTIMATED_NEXT_HALVING_DATE = '2028-04-20';
@@ -963,6 +984,17 @@ export function filterCorrelationSeriesByDate<T extends { date: string }>(
 ): T[] {
   if (!series || series.length === 0) return [];
   return series.filter(p => p.date >= startDate);
+}
+
+/** When the closes under the Q1 floor happened: "… fell in 2010 (33) and 2026 (28)." */
+export function buildFloorYearsNote(byYear: Array<{ year: number; closes: number }> | undefined): string {
+  if (!byYear?.length) return '';
+  const parts = byYear.map(({ year, closes }) => `${year} (${closes})`);
+  const list = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  const early = byYear.some(({ year }) => year === 2010)
+    ? ' In 2010 Bitcoin traded near $0.06 on thin early exchanges.'
+    : '';
+  return `The closes under the line fell in ${list}.${early} `;
 }
 
 // --- Strengthening Power Law (expanding-window fit quality) ---

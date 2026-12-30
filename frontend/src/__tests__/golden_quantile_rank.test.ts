@@ -50,7 +50,8 @@ describe('golden quantile rank regression (btc_daily.csv)', () => {
   let fullResiduals: number[] = [];
 
   beforeAll(() => {
-    allPoints = loadBtcDailyCsv();
+    // Rank against the golden snapshot only; later closes keep shifting the empirical CDF.
+    allPoints = loadBtcDailyCsv().filter(p => p.date <= golden.data_end_date);
     model = golden.q50;
     fullResiduals = buildLogResiduals(
       allPoints.map(p => ({ x: p.x, y: p.y })),

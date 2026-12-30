@@ -16,7 +16,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from backend.quantile_model import QuantilePowerLawModel
+from backend.quantile_model import RANK_TOLERANCE, QuantilePowerLawModel, position_label
 
 DATA_PATH = Path(__file__).parent.parent.parent / "btc_daily.csv"
 
@@ -43,10 +43,7 @@ def test_position_time_below_conditional_share_quantile(fitted_model):
         == current["quantile_label"]
     )
     assert 0.0 <= pos["quantile"] <= 1.0
-    assert pos["quantile_label"].startswith("Q")
-    # Label must match rounded percentile of the same raw quantile
-    expected_label = f"Q{int(round(pos['quantile'] * 100))}"
-    assert pos["quantile_label"] == expected_label
+    assert pos["quantile_label"] == position_label(pos["quantile"], pos["actual_price"] < pos["floor_q1"])
 
 
 def test_current_quantile_matches_full_residual_cdf(fitted_model):
@@ -62,13 +59,13 @@ def test_current_quantile_matches_full_residual_cdf(fitted_model):
     residual = float(latest["log_close"] - (a + b * float(latest["log_days"])))
     std_residual = fitted_model._standardize_scalar_residual(residual, float(latest["days"]))
     std_residuals = fitted_model._std_residuals
-    manual_q = float((std_residuals <= std_residual).mean())
+    manual_q = float((std_residuals <= std_residual + RANK_TOLERANCE).mean())
 
     # API rounds quantile to 4 d.p.; residual to 6 d.p.
     assert abs(manual_q - pos["quantile"]) < 1e-4
     assert abs(residual - pos["residual"]) < 1e-5
     assert abs(std_residual - pos["std_residual"]) < 1e-5
-    assert pos["quantile_label"] == f"Q{int(round(manual_q * 100))}"
+    assert pos["quantile_label"] == position_label(manual_q, pos["actual_price"] < pos["floor_q1"])
     # Truncating early history (day >= 800) is NOT equivalent — documents the Q2 vs Q3 bug class.
     # Evaluate at a fixed 3rd-percentile probe rather than today's live close so the check
     # stays deterministic even if today happens to be the single lowest residual on record.
