@@ -229,9 +229,12 @@ def fetch_btc_daily_closes(
 ) -> List[Tuple[str, float]]:
     """Fetch completed daily Bitcoin closes from CoinGecko.
 
-    CoinGecko's /market_chart?interval=daily appends an extra intraday snapshot
-    timestamped for the current UTC day. Filtering out dates >= today_utc ensures
-    an incomplete intraday price is never frozen as an official daily close.
+    CoinGecko's /market_chart?interval=daily returns one point per UTC midnight.
+    The point stamped 00:00 UTC on day D is the price at the start of D, i.e. the
+    close of day D-1, so it is stored under D-1. The response also ends with an
+    intraday snapshot taken at request time (not at midnight); that point is not a
+    close and is dropped. A midnight point is only kept once its day has finished,
+    i.e. when the close date is before today_utc.
     """
     if days < 1:
         raise ValueError("--btc-days must be at least 1")
@@ -249,13 +252,16 @@ def fetch_btc_daily_closes(
     data = resp.json()
 
     cutoff = today_utc if today_utc is not None else dt.datetime.now(dt.timezone.utc).date()
-    closes: List[Tuple[str, float]] = []
+    closes: Dict[str, float] = {}
     for timestamp_ms, price in data.get("prices", []):
-        date = dt.datetime.fromtimestamp(timestamp_ms / 1000, tz=dt.timezone.utc).date()
-        if date >= cutoff:
-            continue
-        closes.append((date.isoformat(), round(float(price), 2)))
-    return closes
+        stamp = dt.datetime.fromtimestamp(timestamp_ms / 1000, tz=dt.timezone.utc)
+        if (stamp.hour, stamp.minute, stamp.second, stamp.microsecond) != (0, 0, 0, 0):
+            continue  # intraday snapshot, not a daily close
+        close_date = stamp.date() - dt.timedelta(days=1)
+        if close_date >= cutoff:
+            continue  # that UTC day has not finished yet
+        closes[close_date.isoformat()] = round(float(price), 2)
+    return sorted(closes.items())
 
 
 def fetch_yahoo_daily_closes(

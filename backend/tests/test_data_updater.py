@@ -105,9 +105,10 @@ def test_fetch_btc_daily_closes_parses_coingecko_payload():
     session = MagicMock()
     session.get.return_value.json.return_value = {
         "prices": [
-            [1_704_067_200_000, 42000.12],  # 2024-01-01
-            [1_704_153_600_000, 43000.34],  # 2024-01-02
-            [1_704_268_800_000, 43500.55],  # 2024-01-03 intraday (filtered out when today_utc=2024-01-03)
+            [1_704_067_200_000, 42000.12],  # 2024-01-01 00:00 UTC = close of 2023-12-31
+            [1_704_153_600_000, 43000.34],  # 2024-01-02 00:00 UTC = close of 2024-01-01
+            [1_704_240_000_000, 43100.00],  # 2024-01-03 00:00 UTC = close of 2024-01-02
+            [1_704_268_800_000, 43500.55],  # 2024-01-03 08:00 UTC intraday snapshot (dropped)
         ]
     }
     session.get.return_value.raise_for_status = MagicMock()
@@ -115,7 +116,61 @@ def test_fetch_btc_daily_closes_parses_coingecko_payload():
     rows = data_updater.fetch_btc_daily_closes(
         days=30, session=session, today_utc=dt.date(2024, 1, 3)
     )
-    assert rows == [("2024-01-01", 42000.12), ("2024-01-02", 43000.34)]
+    assert rows == [
+        ("2023-12-31", 42000.12),
+        ("2024-01-01", 43000.34),
+        ("2024-01-02", 43100.00),
+    ]
+
+
+def _ms(iso: str) -> int:
+    import datetime as dt
+
+    return int(dt.datetime.fromisoformat(iso).timestamp() * 1000)
+
+
+def test_fetch_btc_daily_closes_dates_midnight_points_as_previous_day():
+    """Real CoinGecko shape on 2026-12-30: midnight points plus a trailing intraday snapshot."""
+    import datetime as dt
+
+    session = MagicMock()
+    session.get.return_value.json.return_value = {
+        "prices": [
+            [_ms("2026-12-28T00:00:00+00:00"), 49237.52],  # close of 2026-12-27
+            [_ms("2026-12-29T00:00:00+00:00"), 48988.81],  # close of 2026-12-28
+            [_ms("2026-12-30T00:00:00+00:00"), 48039.53],  # close of 2026-12-29
+            [_ms("2026-12-30T11:05:10+00:00"), 48758.61],  # intraday, dropped
+        ]
+    }
+    session.get.return_value.raise_for_status = MagicMock()
+
+    rows = data_updater.fetch_btc_daily_closes(
+        days=30, session=session, today_utc=dt.date(2026, 12, 30)
+    )
+    assert rows == [
+        ("2026-12-27", 49237.52),
+        ("2026-12-28", 48988.81),
+        ("2026-12-29", 48039.53),
+    ]
+
+
+def test_fetch_btc_daily_closes_never_stores_an_unfinished_day():
+    """Before the next midnight point exists, today's partial day is never written."""
+    import datetime as dt
+
+    session = MagicMock()
+    session.get.return_value.json.return_value = {
+        "prices": [
+            [_ms("2026-12-29T00:00:00+00:00"), 48988.81],  # close of 2026-12-28
+            [_ms("2026-12-29T15:00:00+00:00"), 48500.00],  # intraday on 2026-12-29
+        ]
+    }
+    session.get.return_value.raise_for_status = MagicMock()
+
+    rows = data_updater.fetch_btc_daily_closes(
+        days=30, session=session, today_utc=dt.date(2026, 12, 29)
+    )
+    assert rows == [("2026-12-28", 48988.81)]
 
 
 def test_fetch_yahoo_daily_closes_parses_chart_payload():
