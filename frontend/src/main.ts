@@ -14,7 +14,9 @@ import {
   updateFloorToggle,
 } from './ui';
 import { Chart } from './chart';
-import { loadAndRender } from './mainChart';
+import { loadAndRender, mainChartGestureHost, resetMainChartView } from './mainChart';
+import { attachChartGestures } from './chartGestures';
+import { setupChartExpand } from './chartExpand';
 import { state } from './state';
 import {
   loadYearEndProjections,
@@ -103,44 +105,15 @@ function setupMainChartCopy() {
   });
 }
 
-function setupMainChartFullscreen() {
-  const chartCard = document.getElementById('main-chart-card');
-  const btn = document.getElementById('chart-fullscreen-btn') as HTMLButtonElement | null;
-  if (!chartCard || !btn) return;
-
-  const expandIcon = btn.querySelector('[data-icon="expand"]');
-  const compressIcon = btn.querySelector('[data-icon="compress"]');
-
-  const updateButtonState = () => {
-    const isFullscreen = document.fullscreenElement === chartCard;
-    btn.setAttribute('aria-pressed', String(isFullscreen));
-    btn.setAttribute(
-      'aria-label',
-      isFullscreen ? 'Exit fullscreen' : 'Expand chart to fullscreen'
-    );
-    btn.title = isFullscreen ? 'Exit fullscreen (Esc)' : 'Expand chart to fullscreen';
-    expandIcon?.classList.toggle('hidden', isFullscreen);
-    compressIcon?.classList.toggle('hidden', !isFullscreen);
-    state.chart?.resize();
-  };
-
-  btn.addEventListener('click', () => {
-    if (document.fullscreenElement === chartCard) {
-      document.exitFullscreen();
-    } else {
-      chartCard.requestFullscreen().catch(err => console.error('Fullscreen failed:', err));
-    }
-  });
-
-  document.addEventListener('fullscreenchange', updateButtonState);
-}
-
 let coreFailed = false;
 
-/** Redraw the chart. After a failed start this is also a retry of everything above the fold. */
-async function refreshMainChart(range = state.currentRange) {
+/**
+ * Show a range, or redraw the current view when no range is given. After a failed start this is
+ * also a retry of everything above the fold.
+ */
+async function refreshMainChart(range?: 'all' | '5y' | '3y' | '1y') {
   if (coreFailed) {
-    state.currentRange = range;
+    state.currentRange = range ?? state.currentRange;
     await loadCore();
   } else {
     await loadAndRender(range);
@@ -157,7 +130,12 @@ function setupPrint() {
 function setupControls() {
   setupMainChartExport();
   setupMainChartCopy();
-  setupMainChartFullscreen();
+  setupChartExpand();
+
+  const canvas = document.getElementById('chart') as HTMLCanvasElement | null;
+  const container = document.getElementById('main-chart-container');
+  if (canvas && container) attachChartGestures(canvas, container, mainChartGestureHost);
+  document.getElementById('chart-reset-btn')?.addEventListener('click', resetMainChartView);
 
   document.querySelectorAll('.range-btn').forEach(btn => {
     btn.addEventListener('click', () => {

@@ -1,5 +1,6 @@
 import { state } from './state';
 import { terminalUi as tu } from './theme';
+import { activeRange } from './viewport';
 
 // --- Loading Indicators (cold-start / slow backend) ---
 
@@ -108,11 +109,13 @@ export function setChartError(overlayId: string, message: string) {
 
 // --- UI Helpers ---
 
+/** Highlight the selected range; none is highlighted while the chart is panned or zoomed. */
 export function updateRangeButtons() {
+  const active = activeRange(state.currentRange, state.customView);
   document.querySelectorAll('.range-btn').forEach(btn => {
     const el = btn as HTMLElement;
-    el.setAttribute('aria-pressed', String(el.dataset.range === state.currentRange));
-    if (el.dataset.range === state.currentRange) {
+    el.setAttribute('aria-pressed', String(el.dataset.range === active));
+    if (el.dataset.range === active) {
       el.classList.add(tu.segActive);
       el.classList.remove(tu.segIdle);
     } else {

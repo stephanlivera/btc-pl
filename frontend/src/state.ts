@@ -2,6 +2,7 @@
 import { END_OF_2035_DAYS as IMPORTED_END_OF_2035_DAYS } from './utils';
 import type { ModelCurveParams, Q50ModelParams } from './utils';
 import { terminal } from './theme';
+import type { View } from './viewport';
 
 export const state = {
   // Fallback "now" value; overwritten by fetchLatestDataDay() on startup.
@@ -11,6 +12,8 @@ export const state = {
   modelVersion: null as string | null,
 
   currentRange: '5y' as 'all' | '5y' | '3y' | '1y',
+  /** Panned or zoomed view of the main chart; null while it shows currentRange. */
+  customView: null as View | null,
   showBands: true,
   showOuterBands: true,
   /** Q1 floor line (trend shifted to the 1st-percentile residual, never decayed). */
