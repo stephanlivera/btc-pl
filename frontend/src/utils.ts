@@ -333,11 +333,11 @@ export function formatTimeTickLabel(day: number, startDays: number, endDays: num
 }
 
 /** 1–2–5 ladder of tick values for a logarithmic axis ($10k, $20k, $50k, $100k, …). */
-export function getLogLadderTicks(min: number, max: number): number[] {
+export function getLogLadderTicks(min: number, max: number, mantissas = [1, 2, 5]): number[] {
   if (!(min > 0) || !(max > min)) return [];
   const ticks: number[] = [];
   for (let exp = Math.floor(Math.log10(min)); exp <= Math.ceil(Math.log10(max)); exp++) {
-    for (const mantissa of [1, 2, 5]) {
+    for (const mantissa of mantissas) {
       const value = mantissa * Math.pow(10, exp);
       if (value >= min * 0.999 && value <= max * 1.001) ticks.push(Number(value.toPrecision(6)));
     }
@@ -348,7 +348,7 @@ export function getLogLadderTicks(min: number, max: number): number[] {
     : ticks;
 }
 
-const TIGHT_LOG_STEPS = [1, 1.5, 2, 3, 5, 7];
+export const TIGHT_LOG_STEPS = [1, 1.5, 2, 3, 5, 7];
 
 /** Largest tight step × 10^n at or below val (lower bound for a short-window log axis). */
 function tightLogLowerBound(val: number): number {
@@ -850,6 +850,16 @@ export function computeParallelPriceAtDay(
   day: number,
   quantile: number,
 ): number | null {
+  const price = computeUnroundedPriceAtDay(params, day, quantile);
+  return price == null ? null : Math.round(price * 100) / 100;
+}
+
+/** The same price before rounding to cents, for drawing: 2010 prices are only a few cents. */
+export function computeUnroundedPriceAtDay(
+  params: ModelCurveParams,
+  day: number,
+  quantile: number,
+): number | null {
   if (!(day > 0)) return null;
   const baseOffset = lookupResidualOffset(params.residualQuantiles, quantile);
   if (baseOffset == null) return null;
@@ -859,7 +869,7 @@ export function computeParallelPriceAtDay(
     Math.abs(quantile - FLOOR_QUANTILE) < 1e-9 ||
     baseOffset <= 0;
   const offset = isParallel ? baseOffset : baseOffset * upsideScale(day, params.upsideDecay);
-  return Math.round(10 ** (centralLog + offset) * 100) / 100;
+  return 10 ** (centralLog + offset);
 }
 
 /** Generate parallel quantile curves locally from /parameters (zero network round-trips). */
